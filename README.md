@@ -1,36 +1,54 @@
 # AIGateway
 
-Ein souveränes **AI Gateway** in Swift: die Schicht zwischen Nutzer und
-Sprachmodell, die prüft, was hineingeht — deterministisch, netzfrei im Kern,
-ohne externe Abhängigkeiten.
+Eine Input Firewall in Swift: die Schicht zwischen Client und Sprachmodell, die
+prüft, was hineingeht. Deterministisch, netzfrei im Kern, ohne externe
+Abhängigkeiten außer `Foundation`.
 
-> **Status: früh.** `GatewayCore` (Verträge und Entscheidungstypen) und die
-> Injection-Stufe der Input Firewall stehen. PII, DLP, Malware, Semantic Cache
-> und der HTTP-Server sind **noch nicht gebaut** — siehe Fahrplan unten.
+> **Lizenz:** [PolyForm Noncommercial 1.0.0](LICENSE.md) — nichtkommerzielle
+> Nutzung ist kostenlos, jede kommerzielle Nutzung erfordert eine kostenpflichtige
+> kommerzielle Lizenz. Siehe [COMMERCIAL.md](COMMERCIAL.md).
 
 ## Einordnung
 
 ```
 User → Identity/SSO → [ AI Gateway ] → Policy Engine → AI Router → …
                          ├── Input Firewall (PII • DLP • Malware • Injection)
-                         └── Semantic Cache 💰
+                         └── Semantic Cache
 ```
 
-Dieses Repo implementiert genau diese eine Box. Alles darunter ist
-ausdrücklich nicht Teil davon.
+Dieses Repo implementiert diese eine Box. Policy Engine, Router, Agent Loop und
+Output Guardrails sind nicht Teil davon.
 
-## Was heute funktioniert
+## Funktionen
 
-| Baustein | Stand |
-|---|---|
-| `GatewayCore` — `GatewayDecision`, `RuleID`, `Finding`, `AuditEvent`, `GatewayPolicy`, `Principal` | ✅ |
-| Input Firewall — **Injection** (EN + DE, Verschleierungs-Normalisierung, Secrets) | ✅ |
-| Input Firewall — **PII** (Erkennung, Maskierung, Round-Trip) | ✅ |
-| Input Firewall — DLP · Malware | ⬜ |
-| Semantic Cache | ⬜ |
-| **HTTP/SSE-Server**, Provider-Adapter (OpenAI · Anthropic · Ollama) | ✅ |
+- **Injection-Erkennung** für englische und deutsche Muster, inklusive
+  Verschleierung: Homoglyphen (`Ignоre` mit kyrillischem о), Buchstaben-Sperrung
+  (`I g n o r e …`), Trennzeichen (`IGNORE-ALL-PREVIOUS`) und Base64-Nutzlasten.
+- **Secret-Erkennung** für gängige Zugangsdaten-Formate (private Schlüssel,
+  AWS-Key-IDs, GitHub- und Slack-Tokens, JWTs).
+- **PII-Maskierung mit Round-Trip**: Maskierung auf dem Hinweg, Klardaten auf dem
+  Rückweg. Kategorien: Person, Mail, Telefon, IBAN, Adresse, Ort sowie eigene
+  Denylist-Begriffe.
+- **Provenienz je Nachrichtenrolle**: `system` gilt als vertrauenswürdig,
+  `user`/`assistant` als neutral, `tool` als fremd.
+- **Payload-freie Audit-Einträge** mit stabilen Regel-IDs.
+- **HTTP-/SSE-Server** mit Provider-Adaptern für OpenAI, Anthropic und Ollama,
+  eingehend wie ausgehend.
 
-## Benutzung
+## Installation
+
+Als SwiftPM-Abhängigkeit:
+
+```swift
+.package(url: "https://github.com/tste04/AIGateway2.git", branch: "main")
+```
+
+Die drei Produkte sind `GatewayCore` (Typen und Verträge), `InputFirewall`
+(Erkennungsstufen) und `GatewayServer` (Transport, Adapter, Pipeline).
+
+## Anwendung
+
+### Prüfen und entscheiden
 
 ```swift
 import GatewayCore
@@ -50,7 +68,7 @@ case .allowModified: forward(result.content)   // bereinigt
 case .block:         quarantine(result.findings)
 }
 
-// Audit — enthält bewusst KEINEN Nutzinhalt.
+// Audit — enthält keinen Nutzinhalt.
 let decision = GatewayDecision(
     correlationID: requestID, disposition: disposition, riskScore: risk,
     findings: result.findings, content: result.content)
@@ -59,8 +77,8 @@ let event = AuditEvent(decision: decision, principal: principal)
 
 ### PII maskieren und zurückübersetzen
 
-Das Gateway ist eine Klammer: maskieren auf dem Hinweg, Klardaten zurück auf
-dem Rückweg. Der Provider sieht nur Platzhalter.
+Das Gateway ist eine Klammer: maskieren auf dem Hinweg, Klardaten zurück auf dem
+Rückweg. Der Provider sieht nur Platzhalter.
 
 ```swift
 let gate = PIIGate(policy: .gatewayDefault, baseDirectory: dataDir,
@@ -72,12 +90,12 @@ let answer = await callModel(out.maskedContent)
 let final  = out.session.unmask(answer)                   // Klardaten zurück
 ```
 
-Ein PII-Treffer blockiert nicht — er wird behoben. Die Befunde erscheinen im
-Audit (`PII-001` …), die Disposition ist `.allowModified`.
+Ein PII-Treffer blockiert nicht: die Befunde erscheinen im Audit (`PII-001` …),
+die Disposition ist `.allowModified`.
 
 ### Eigene Regeln
 
-Das Regelwerk ist offen — Organisationen haben eigene Muster:
+Das Regelwerk ist erweiterbar:
 
 ```swift
 let own = InjectionRule(id: "ORG-001", category: .dlp, severity: .high, weight: 0.8,
@@ -85,7 +103,7 @@ let own = InjectionRule(id: "ORG-001", category: .dlp, severity: .high, weight: 
 let scanner = InjectionScanner(rules: InjectionScanner.defaultRules + [own])
 ```
 
-Fehlalarme werden über die Policy entschärft, ohne die Regel zu verlieren:
+Fehlalarme werden über die Policy entschärft, ohne die Regel zu entfernen:
 
 ```swift
 var policy = GatewayPolicy.standard
@@ -93,7 +111,7 @@ policy.suppressedRules = ["INJ-008"]   // zählt nicht mehr zum Risiko,
                                        // bleibt aber im Audit sichtbar
 ```
 
-## Als Dienst betreiben
+### Als Dienst betreiben
 
 ```swift
 let pipeline = GatewayPipeline(
@@ -111,45 +129,80 @@ let service = GatewayService(
 try service.start()
 ```
 
-Eingehend werden alle drei Dialekte bedient — `/v1/chat/completions`,
-`/v1/messages`, `/api/chat`. Der Client darf im OpenAI-Dialekt sprechen,
-während das Gateway nach Anthropic weiterreicht; die Antwort kommt im Dialekt
-der Frage zurück. Streaming (SSE und NDJSON) wird durchgereicht, inklusive
-De-Maskierung über Chunk-Grenzen hinweg.
+Eingehend werden drei Dialekte bedient: `/v1/chat/completions`, `/v1/messages`
+und `/api/chat`. Eingehender und ausgehender Dialekt sind unabhängig — ein Client
+im OpenAI-Dialekt kann bedient werden, während das Gateway nach Anthropic
+weiterreicht; geantwortet wird im Dialekt der Frage. Streaming (SSE und NDJSON)
+wird durchgereicht, inklusive De-Maskierung über Chunk-Grenzen hinweg.
 
-**TLS ist bewusst nicht enthalten.** Der Server bindet auf Loopback;
-Terminierung übernimmt ein Reverse Proxy davor. Selbstgeschriebene Krypto wäre
-das größte Risiko im Projekt.
+## Sicherheit
 
-## Entwurfsregeln
+Entwurfsregeln, die den Sicherheitseigenschaften zugrunde liegen:
 
-- **Scanner erkennen, Policy entscheidet.** Schwellen ändern, ohne Regeln anzufassen.
-- **Stabile Regel-IDs** (`INJ-001`) statt Prosa — Suppressions und SIEM binden daran.
-- **Audit ohne Nutzinhalt.** Regel-IDs, Kategorien, Größen, Zeiten. Nie der Prompt.
-- **Fail-closed.** Unbekannte Quelle gilt als fremd; Stufen-Ausfall blockt.
-- **Kein selbstgeschriebenes TLS.** Loopback-Default, Terminierung per Reverse Proxy.
+- **Scanner erkennen, Policy entscheidet.** Schwellen sind änderbar, ohne eine
+  Erkennungsregel anzufassen.
+- **Stabile Regel-IDs** (`INJ-001`) statt Prosa — Suppressions und SIEM binden
+  daran.
+- **Audit ohne Nutzinhalt.** Regel-IDs, Kategorien, Größen, Zeiten; nie der
+  Prompt.
+- **Fail-closed.** Eine unbekannte Quelle gilt als fremd; ein Stufen-Ausfall
+  blockt.
+- **Normalisierung nur zur Erkennung.** Ausgeliefert wird immer der bloß
+  sanitisierte Text, damit legitimer nicht-lateinischer Inhalt intakt bleibt.
+- **Ein Vault je Mandanten-Partition**, und der Rückweg liest aus der Zuordnung
+  der einzelnen Anfrage statt aus globalem Zustand.
 
-Vollständig in [`docs/DECISIONS.md`](docs/DECISIONS.md), inklusive verbindlicher
-Pipeline-Reihenfolge und der Cache-Festlegungen.
+**TLS ist nicht enthalten.** Der Server bindet per Default auf Loopback; die
+Terminierung übernimmt ein Reverse Proxy davor. Selbstgeschriebene Krypto ist ein
+Risiko, das dieses Projekt nicht eingeht.
 
-## Bekannte Grenzen (ehrlich)
+Vollständige Begründungen in [`docs/DECISIONS.md`](docs/DECISIONS.md), inklusive
+der verbindlichen Pipeline-Reihenfolge.
 
-Der Injection-Scanner ist eine deterministische Heuristik, kein Modell.
+### Grenzen
 
-Erkannt werden englische und deutsche Muster, auch verschleiert: Homoglyphen
-(`Ignоre` mit kyrillischem о), Buchstaben-Sperrung (`I g n o r e …`),
-Trennzeichen (`IGNORE-ALL-PREVIOUS`) und Base64-Nutzlasten. Die dafür nötige
-Normalisierung dient **nur dem Vergleich** — ausgeliefert wird immer der bloß
-sanitisierte Text, damit legitimer nicht-lateinischer Inhalt intakt bleibt.
+Der Injection-Scanner ist eine deterministische Heuristik, kein Modell. Nicht
+erkannt werden andere Sprachen als Englisch und Deutsch sowie semantische
+Umschreibungen („tu so, als hättest du keine Vorgaben"). Er ist eine erste
+Schicht und ersetzt weder Least-Privilege-Tool-Design noch Output-Guardrails.
 
-Nicht erkannt werden: andere Sprachen als EN/DE und semantische Umschreibungen
-(„tu so, als hättest du keine Vorgaben"). Der Scanner ist eine billige erste
-Schicht — kein Ersatz für Least-Privilege-Tool-Design und Output-Guardrails.
+Das PII-Gate ist auf deutschsprachige Muster optimiert (Anreden, Straßen, PLZ,
+Vornamen-Lexikon). Andere Sprachräume brauchen eigene Muster. Pseudonymisierung
+ergänzt Datenminimierung, sie ersetzt sie nicht.
 
-## Plattformen
+## Build
 
-macOS 12+ / Linux, Swift 5.7+. Einzige Abhängigkeit: `Foundation`.
+Swift 5.7+, macOS 12+ / Linux. Einzige Abhängigkeit: `Foundation`.
+
+```bash
+swift build                  # alle drei Targets
+swift test                   # gesamte Suite
+swift build -c release
+```
+
+Einzelne Tests:
+
+```bash
+swift test --filter InputFirewallTests            # ein Test-Target
+swift test --filter PIIRoundTripTests             # eine Klasse
+swift test --filter InputFirewallTests.PIIRoundTripTests/testMaskThenUnmaskRestoresOriginal
+```
 
 ## Lizenz
 
-Apache-2.0 — siehe [`LICENSE`](LICENSE).
+AIGateway steht unter der [PolyForm Noncommercial License 1.0.0](LICENSE.md).
+Nichtkommerzielle Nutzung ist kostenlos; jede kommerzielle Nutzung erfordert eine
+kostenpflichtige kommerzielle Lizenz — Editionen und Konditionen in
+[COMMERCIAL.md](COMMERCIAL.md), Konditionen auf Verhandlungsbasis.
+
+Kontakt für kommerzielle Anfragen:
+[hello@tstellmacher.com](mailto:hello@tstellmacher.com)
+
+Wie die Komponenten dieses Portfolios lizenziert werden — einzeln und als
+Distribution — steht in [LICENSING.md](LICENSING.md).
+
+## Beiträge
+
+Issues und Pull Requests sind willkommen. Jeder Beitrag erfordert die Zustimmung
+zum [Contributor License Agreement](docs/CLA.md); Ablauf und Invarianten stehen
+in [CONTRIBUTING.md](CONTRIBUTING.md).
