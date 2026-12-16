@@ -42,8 +42,20 @@ public struct SecretPattern: Sendable {
 /// The built-in secret formats: `SEC-0xx` in the injection stage, `DLP-010` and
 /// up in the DLP stage. Same patterns, different action.
 public let defaultSecretPatterns: [SecretPattern] = [
+    // The whole block, not only its first line: the body is the secret. Lines
+    // may be separated by real line breaks or by a literal `\n`, as in a key
+    // pasted from a JSON file. Without an END line the match ends after the
+    // last line that looks like key material.
+    //
+    // Every repetition that can be backtracked into is bounded. The regex
+    // engine keeps a frame per iteration, and when that stack overflows on a
+    // long run of whitespace it reports no match at all, not even the header.
     SecretPattern(injectionID: "SEC-001", dlpID: "DLP-010", label: "private-key block",
-                  pattern: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#,
+                  pattern: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#
+                    + #"(?:\s{0,64}(?:\\[nr]\s{0,64}){0,4}(?:Proc-Type|DEK-Info):[^\n\\]{0,128}){0,2}"#
+                    + #"(?:\s{0,64}(?:\\[nr]\s{0,64}){0,4}[A-Za-z0-9+/]{16}[A-Za-z0-9+/]*={0,2}){0,200}"#
+                    + #"(?:\s{0,64}(?:\\[nr]\s{0,64}){0,4}[A-Za-z0-9+/]{0,15}={0,2}"#
+                    + #"\s{0,64}(?:\\[nr]\s{0,64}){0,4}-----END [A-Z ]*PRIVATE KEY-----)?"#,
                   caseSensitive: true, severity: .critical, weight: 0.45),
     SecretPattern(injectionID: "SEC-002", dlpID: "DLP-011", label: "AWS access key id",
                   pattern: #"\bAKIA[0-9A-Z]{16}\b"#,
