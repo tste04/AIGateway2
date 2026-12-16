@@ -112,15 +112,17 @@ for (index, argument) in arguments.enumerated().dropFirst() {
     fail("unknown argument '\(argument)' — see --help")
 }
 
-var configuration = DaemonConfiguration()
+var configurationPath: String?
 if let index = arguments.firstIndex(of: "--config") {
     guard index + 1 < arguments.count else { fail("--config needs a path") }
-    do {
-        configuration = try DaemonConfiguration.load(
-            contentsOf: URL(fileURLWithPath: arguments[index + 1]))
-    } catch {
-        fail("\(error)")
-    }
+    configurationPath = arguments[index + 1]
+}
+
+let configuration: DaemonConfiguration
+do {
+    configuration = try DaemonConfiguration.load(path: configurationPath)
+} catch {
+    fail("\(error)")
 }
 
 // MARK: - Wiring

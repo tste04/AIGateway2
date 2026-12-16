@@ -13,6 +13,11 @@
     "pii": true,
     "dlp": true
   },
-  "nextStage": "https://policy.internal/v1/decide",
+  "maskingSessions": {
+    "enabled": true,
+    "timeToLive": 900,
+    "extendedTimeToLive": 14400
+  },
+  "nextStage": "https://next-stage.example/v1/decide",
   "drainSeconds": 15
 }

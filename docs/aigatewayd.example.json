@@ -12,8 +12,8 @@
   },
   "policy": {
     "blockThreshold": 0.7,
-    "maxInputBytes": 262144,
-    "maxMessages": 64,
+    "maxInputBytes": 1000000,
+    "maxMessages": 1000,
     "stageBudgetMilliseconds": 50,
     "failClosed": true,
     "capClientSystemTrust": false
@@ -44,6 +44,10 @@
     "burst": 10,
     "maxTrackedSubjects": 10000
   },
+  "identity": {
+    "enabled": false,
+    "allowAnonymous": true
+  },
   "quarantine": {
     "enabled": false,
     "detail": "counts",
@@ -56,10 +60,6 @@
     "timeToLive": 900,
     "extendedTimeToLive": 14400,
     "maxSessions": 10000
-  },
-  "identity": {
-    "enabled": false,
-    "allowAnonymous": true
   },
   "drainSeconds": 15
 }
