@@ -1,0 +1,9 @@
+.build
+.git
+.github
+.swiftpm
+.env
+docs
+*.md
+compose.yaml
+Dockerfile

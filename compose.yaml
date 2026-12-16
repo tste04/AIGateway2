@@ -1,0 +1,34 @@
+# AI Gateway in front of a local Ollama instance.
+#
+# Settings come from the environment. Copy .env.example to .env to change
+# them; values set there replace the defaults below.
+services:
+  gateway:
+    build: .
+    ports:
+      # Loopback only. The gateway has no TLS and no client authentication.
+      - "127.0.0.1:${AIGATEWAY_SERVER_PORT:-8080}:${AIGATEWAY_SERVER_PORT:-8080}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      AIGATEWAY_SERVER_LOOPBACK_ONLY: "false"
+      AIGATEWAY_SERVER_UPSTREAM: ${AIGATEWAY_SERVER_UPSTREAM:-ollama}
+      AIGATEWAY_SERVER_UPSTREAM_BASE_URL: ${AIGATEWAY_SERVER_UPSTREAM_BASE_URL:-http://ollama:11434}
+    depends_on:
+      - ollama
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  ollama:
