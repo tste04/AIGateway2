@@ -4,34 +4,32 @@
 import XCTest
 @testable import GatewayServer
 
-// MARK: - EventStreamParser: Chunk-Grenzen zerstoeren keine Zeichen (M2)
+// MARK: - EventStreamParser: chunk boundaries do not corrupt characters
 //
-// Die Zeilen-Pufferung ueber Chunk-Grenzen ist bereits in
-// GatewayServerTests.EventStreamParserTests belegt. Hier steht der Fall, der
-// vorher fehlschlug: eine Mehrbyte-UTF-8-Sequenz, die MITTEN zwischen ihren
-// Bytes zerschnitten wird, darf nicht durch U+FFFD ersetzt werden. Fuer
-// deutschsprachigen Inhalt realistisch — URLSession schneidet an beliebigen
-// TCP-Grenzen.
+// Line buffering across chunk boundaries is covered by `EventStreamParserTests`
+// in GatewayServerTests.swift. This file covers a multibyte UTF-8 sequence cut
+// between its bytes, which must not turn into U+FFFD. URLSession delivers
+// chunks at arbitrary TCP boundaries, so this happens with non-ASCII content.
 
 final class EventStreamParserUTF8Tests: XCTestCase {
 
     func testMultibyteCharSplitAcrossChunksIsNotCorrupted() {
         var parser = EventStreamParser(framing: .newlineDelimitedJSON)
 
-        // Zeile: {"m":"gruen"} mit echtem ue = U+00FC (0xC3 0xBC), plus \n.
+        // Line {"m":"grün"} with ü (U+00FC) encoded as 0xC3 0xBC, plus \n.
         var line = Data(#"{"m":"gr"#.utf8)
-        line.append(contentsOf: [0xC3, 0xBC] as [UInt8])   // ue
+        line.append(contentsOf: [0xC3, 0xBC] as [UInt8])   // ü
         line.append(Data(#"n"}"#.utf8))
         line.append(0x0A)
 
-        // Schnitt MITTEN in der ue-Sequenz — zwischen 0xC3 und 0xBC.
+        // Cut inside the ü sequence, between 0xC3 and 0xBC.
         let cut = #"{"m":"gr"#.utf8.count + 1
         let first = parser.consume(line.prefix(cut))
         let second = parser.consume(line.suffix(from: line.index(line.startIndex, offsetBy: cut)))
 
-        XCTAssertEqual(first, [], "vor der Zeilengrenze wird nichts geliefert")
+        XCTAssertEqual(first, [], "nothing is delivered before the line boundary")
         XCTAssertEqual(second, [#"{"m":"grün"}"#])
         XCTAssertFalse((second.first ?? "").contains("\u{FFFD}"),
-                       "kein Ersetzungszeichen — die Sequenz blieb im Byte-Puffer")
+                       "no replacement character: the sequence stays in the byte buffer")
     }
 }

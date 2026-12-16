@@ -6,12 +6,12 @@ import GatewayCore
 import InputFirewall
 @testable import GatewayServer
 
-// MARK: - Secrets verlassen die Box nicht (M7)
+// MARK: - Secrets do not leave the gateway
 //
-// Die Injection-Stufe ERKENNT Secrets (SEC-00x, Gewicht), aber ein einzelnes
-// Secret in einer user-Nachricht scort unter der Blockschwelle. Die DLP-Stufe
-// REDIGIERT sie — nach der Maskierung und VOR dem Cache-Schluessel, also bevor
-// das Secret den Provider oder den Cache-Index erreicht.
+// The injection stage detects secrets (SEC rules, weighted), but a single
+// secret in a user message scores below the block threshold. The DLP stage
+// redacts them after masking and before the cache key is built, so a secret
+// reaches neither the provider nor the cache index.
 
 final class SecretRedactionTests: XCTestCase {
 
@@ -32,17 +32,16 @@ final class SecretRedactionTests: XCTestCase {
             principal: .anonymous)
 
         let forwarded = outcome.forward?.scannableText ?? ""
-        XCTAssertFalse(forwarded.contains(secret), "das Secret darf den Provider nicht erreichen")
+        XCTAssertFalse(forwarded.contains(secret), "the secret must not reach the provider")
         XCTAssertTrue(forwarded.contains("[SECRET]"))
-        // Erkennung UND Handlung stehen im Audit.
         XCTAssertTrue(outcome.decision.findings.contains { $0.ruleID == "SEC-002" },
-                      "Injection erkennt das Secret")
+                      "the injection stage detects the secret")
         XCTAssertTrue(outcome.decision.findings.contains { $0.ruleID == "DLP-011" },
-                      "DLP redigiert es")
+                      "DLP redacts it")
     }
 
-    /// Ein Format, beide Stufen: das Secret verlaesst die Box nicht, und
-    /// Erkennung (SEC) wie Handlung (DLP) stehen im Audit.
+    /// One format, both stages: the secret is not forwarded, and detection
+    /// (SEC) and redaction (DLP) both appear in the audit.
     private func assertRedacted(_ secret: String, sec: RuleID, dlp: RuleID,
                                 file: StaticString = #filePath,
                                 line: UInt = #line) async {
@@ -52,13 +51,13 @@ final class SecretRedactionTests: XCTestCase {
             principal: .anonymous)
         let forwarded = outcome.forward?.scannableText ?? ""
         XCTAssertFalse(forwarded.contains(secret),
-                       "\(sec): das Secret darf den Provider nicht erreichen",
+                       "\(sec): the secret must not reach the provider",
                        file: file, line: line)
         XCTAssertTrue(forwarded.contains("[SECRET]"), file: file, line: line)
         XCTAssertTrue(outcome.decision.findings.contains { $0.ruleID == sec },
-                      "\(sec) erkennt", file: file, line: line)
+                      "\(sec) detects", file: file, line: line)
         XCTAssertTrue(outcome.decision.findings.contains { $0.ruleID == dlp },
-                      "\(dlp) redigiert", file: file, line: line)
+                      "\(dlp) redacts", file: file, line: line)
     }
 
     func testGoogleAPIKeyIsRedacted() async {
@@ -72,8 +71,8 @@ final class SecretRedactionTests: XCTestCase {
     }
 
     func testStripeTestKeyPassesUntouched() async {
-        // Die Gegenprobe zur live-Entscheidung: Test-Schluessel sind wertlos
-        // und stehen legitim in Doku — kein Fund, keine Redaktion.
+        // Counterpart to the live key: test keys are worthless and appear
+        // legitimately in documentation, so no finding and no redaction.
         let outcome = await pipeline().process(
             ChatRequest(model: "m", messages: [ChatMessage(
                 role: .user, content: "Beispiel: sk_test_FAKEFAKEFAKEFAKEFAKE")]),
@@ -104,8 +103,8 @@ final class SecretRedactionTests: XCTestCase {
     }
 
     func testPasswordTalkWithoutValueIsNoFinding() async {
-        // Die Enge der Regel: ohne zitierten Wert kein Fund — normale Rede
-        // ueber Passwoerter ist kein Secret.
+        // The rule is narrow: no finding without a quoted value. Plain talk
+        // about passwords is not a secret.
         let outcome = await pipeline().process(
             ChatRequest(model: "m", messages: [ChatMessage(
                 role: .user, content: "Mein Passwort ist sicher und bleibt geheim.")]),
@@ -115,10 +114,10 @@ final class SecretRedactionTests: XCTestCase {
     }
 
     func testGenericSkPatternCoversOpenAIAndAnthropicKeys() async {
-        // SEC-006 (sk-...) deckt die Schluessel der grossen Modellanbieter
-        // GENERISCH ab — deshalb gibt es fuer OpenAI und Anthropic keine
-        // eigenen Regeln. Dieser Test nagelt die Abdeckung fest: wer das
-        // sk-Muster enger zieht, verliert sie nicht still.
+        // SEC-006 (sk-...) covers the keys of the large model providers
+        // generically, which is why OpenAI and Anthropic have no rules of
+        // their own. This test pins that coverage, so narrowing the sk-
+        // pattern cannot lose it silently.
         await assertRedacted("sk-FAKEFAKEFAKEFAKEFAKEFAKE",
                              sec: "SEC-006", dlp: "DLP-015")
         await assertRedacted("sk-ant-FAKEFAKEFAKEFAKEFAKEFAKE",
@@ -126,14 +125,14 @@ final class SecretRedactionTests: XCTestCase {
     }
 
     func testRedactedSecretDoesNotEnterTheCacheKey() async {
-        // Der Cache-Schluessel entsteht aus dem forwarded-Text NACH der DLP-Stufe.
-        // Ist das Secret dort weg, kann es nicht im Cache-Index landen.
+        // The cache key is built from the forwarded text after the DLP stage,
+        // so a redacted secret cannot end up in the cache index.
         let secret = "AKIAIOSFODNN7EXAMPLE"
         let pipe = pipeline()
         let outcome = await pipe.process(
             ChatRequest(model: "m", messages: [ChatMessage(role: .user, content: "Key \(secret)")]),
             principal: .anonymous)
         let key = CacheKey(partition: Principal.anonymous.cachePartition, request: outcome.forward!)
-        XCTAssertFalse(key.prompt.contains(secret), "kein Secret im Cache-Schluessel")
+        XCTAssertFalse(key.prompt.contains(secret), "no secret in the cache key")
     }
 }

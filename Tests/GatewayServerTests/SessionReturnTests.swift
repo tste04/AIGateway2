@@ -6,12 +6,12 @@ import GatewayCore
 import InputFirewall
 @testable import GatewayServer
 
-// MARK: - Rueckweg der Stufen-Variante
+// MARK: - Return endpoints (`/v1/session/*`)
 //
-// Die naechste Box bringt den fertigen Text zurueck und holt sich die
-// Klardaten ueber /v1/session/unmask; extend und close steuern die Frist.
-// Getestet gegen `GatewayService.handle` mit aufzeichnendem Responder —
-// derselbe Schnitt wie in GatewayServiceTests.
+// In stage mode the next stage sends the finished text back and gets the
+// original values through /v1/session/unmask. extend and close control the
+// session TTL. Tested through `GatewayService.handle` with a recording
+// responder, as in GatewayServiceTests.
 
 private final class RecordingResponder: HTTPResponder, @unchecked Sendable {
     private let lock = NSLock()
@@ -50,8 +50,8 @@ final class SessionReturnTests: XCTestCase {
         store = MaskingSessionStore()
         var policy = GatewayPolicy.standard
         policy.stageBudgetMilliseconds = 10_000
-        // Mit PII-Stufe: nur eine nicht-leere Zuordnung wird geparkt — die
-        // Betriebsarten-Tests brauchen also echten PII-Inhalt.
+        // With the PII stage: only a non-empty mapping is parked, so the
+        // mode tests need real PII content.
         let pipeline = GatewayPipeline(
             pii: PIIGate(policy: .gatewayDefault, baseDirectory: nil),
             policy: policy, sessions: store)
@@ -87,13 +87,13 @@ final class SessionReturnTests: XCTestCase {
         XCTAssertEqual(first.bodyJSON["content"] as? String, "Antwort fuer Alice Meier.")
         XCTAssertEqual(first.bodyJSON["restored"] as? Bool, true)
 
-        // De-Maskierung ist der letzte Schritt: die Zuordnung ist danach weg.
+        // Unmasking is the last step: the mapping is gone afterwards.
         let second = await post("/v1/session/unmask",
                                 ["correlation_id": "corr-1",
                                  "content": "[Person-1]"])
         XCTAssertEqual(second.bodyJSON["restored"] as? Bool, false)
         XCTAssertEqual(second.bodyJSON["content"] as? String, "[Person-1]",
-                       "ohne Zuordnung bleiben die Platzhalter sichtbar stehen")
+                       "without a mapping the placeholders stay visible")
     }
 
     func testKeepLeavesTheSessionForAPreview() async {
@@ -104,12 +104,12 @@ final class SessionReturnTests: XCTestCase {
         let again = await post("/v1/session/unmask",
                                ["correlation_id": "corr-1", "content": "[Person-1]"])
         XCTAssertEqual(again.bodyJSON["restored"] as? Bool, true,
-                       "keep laesst die Zuordnung fuer die Freigabe-Vorschau stehen")
+                       "keep leaves the mapping in place for the approval preview")
     }
 
     func testForeignPartitionGetsPlaceholdersNotData() async {
-        // Die correlationID zu kennen reicht nicht: die Zuordnung gehoert
-        // einer anderen Partition, der Text kommt unaufgeloest zurueck.
+        // Knowing the correlation ID is not enough: the mapping belongs to
+        // another partition, so the text comes back unresolved.
         await park(["[Person-1]": "Geheim"], partition: "tenant-b|scope")
         let response = await post("/v1/session/unmask",
                                   ["correlation_id": "corr-1", "content": "[Person-1]"])
@@ -149,20 +149,18 @@ final class SessionReturnTests: XCTestCase {
         XCTAssertEqual(response.status, 404)
     }
 
-    // MARK: Die Klammer je Betriebsart
+    // MARK: Masking round trip per mode
 
     private func chat() -> [String: Any] {
-        // Enthaelt PII (denselben Namen wie der gruene Maskierungs-Test),
-        // damit eine nicht-leere Zuordnung entsteht — leere werden nicht
-        // geparkt.
+        // Contains PII, because empty mappings are not parked.
         ["model": "m", "stream": false,
          "messages": [["role": "user",
                        "content": "Bitte an Frau Anna Schmidt senden."]]]
     }
 
     func testProxyModeClosesTheParkedSessionAfterTheAnswer() async {
-        // Alleinbetrieb: mit der Antwort ist die Klammer zu — niemand kommt
-        // spaeter noch einmal vorbei.
+        // Proxy mode: the masking round trip ends with the answer, and
+        // nothing comes back for the session later.
         let responder = await post("/v1/chat/completions", chat())
         XCTAssertEqual(responder.status, 200)
         let remaining = await store.count()
@@ -170,8 +168,9 @@ final class SessionReturnTests: XCTestCase {
     }
 
     func testStageModeKeepsTheParkedSessionForTheReturnPath() async {
-        // Stufenbetrieb: die naechste Box (hier ein toter Port, der Fehlschlag
-        // ist egal) arbeitet weiter — die Zuordnung muss den Rueckweg erleben.
+        // Stage mode: the next stage (a dead port here, the failure does not
+        // matter) keeps working, so the mapping must survive for the return
+        // endpoints.
         var policy = GatewayPolicy.standard
         policy.stageBudgetMilliseconds = 10_000
         let staged = GatewayService(
@@ -188,6 +187,6 @@ final class SessionReturnTests: XCTestCase {
             responder)
 
         let remaining = await store.count()
-        XCTAssertEqual(remaining, 1, "die Klammer bleibt fuer den Rueckweg offen")
+        XCTAssertEqual(remaining, 1, "the masking round trip stays open for the return endpoints")
     }
 }

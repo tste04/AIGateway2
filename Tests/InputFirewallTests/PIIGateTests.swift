@@ -5,24 +5,21 @@ import XCTest
 import GatewayCore
 @testable import InputFirewall
 
-// In-Memory-Vault (baseDirectory nil) — kein Dateisystem, deterministisch.
+// In-memory vault (`baseDirectory: nil`): no file system, deterministic.
 private func makeGate(_ policy: PseudonymizationPolicy = .gatewayDefault) -> PIIGate {
     PIIGate(policy: policy, baseDirectory: nil)
 }
 
-/// Sucht die TOKEN-Form zu einem Klarwert.
+/// Returns the token form for an original value.
 ///
-/// Die Zuordnung traegt zu jedem Klarwert zwei Schluessel — das Token
-/// (`[Person-1]`) und die Alias-Form (`Alex A.`), damit der Rueckweg beide
-/// aufloest. `Dictionary.first(where:)` hat aber keine definierte Reihenfolge,
-/// und Swift wuerfelt den Hash-Seed je Prozess neu: wer so das „Token" holt,
-/// bekommt mal die eine und mal die andere Form. Genau daran ist dieser Test
-/// auf CI gescheitert, nachdem er lokal und im ersten Lauf zufaellig richtig lag.
+/// The mapping holds two keys per value, the token (`[Person-1]`) and the alias
+/// (`Alex A.`), so the response path resolves both. Dictionary order changes
+/// with the per-process hash seed, hence the explicit `[Person-` prefix filter.
 private func personToken(_ mapping: [String: String], for value: String) -> String? {
     mapping.first { $0.value == value && $0.key.hasPrefix("[Person-") }?.key
 }
 
-// MARK: - Round-Trip: die eigentliche Gateway-Leistung
+// MARK: - Masking round trip
 
 final class PIIRoundTripTests: XCTestCase {
 
@@ -37,8 +34,6 @@ final class PIIRoundTripTests: XCTestCase {
     }
 
     func testModelAnswerIsUnmasked() async {
-        // Der eigentliche Zweck: die Antwort kommt mit Platzhaltern zurueck und
-        // wird fuer den Nutzer wieder aufgeloest.
         let gate = makeGate()
         let out = await gate.mask("Herr Klaus Mueller hat zugestimmt.")
         let answer = out.session.unmask("Ich habe [Person-1] notiert.")
@@ -48,14 +43,12 @@ final class PIIRoundTripTests: XCTestCase {
     func testUnmaskLeavesUnknownTokensAlone() async {
         let gate = makeGate()
         let out = await gate.mask("Frau Anna Schmidt")
-        // Ein Token, das nie vergeben wurde, bleibt stehen — kein Raten.
         XCTAssertEqual(out.session.unmask("[Person-99] unbekannt"), "[Person-99] unbekannt")
     }
 
     func testSessionIsSelfContained() async {
         let gate = makeGate()
         let out = await gate.mask("Herr Klaus Mueller")
-        // Die Session traegt die Zuordnung selbst — unabhaengig vom Gate.
         let isolated = MaskingSession(mapping: out.session.mapping)
         XCTAssertEqual(isolated.unmask("[Person-1]"), "Klaus Mueller")
     }
@@ -74,7 +67,7 @@ final class PIIRoundTripTests: XCTestCase {
     }
 }
 
-// MARK: - Erkennung
+// MARK: - Detection
 
 final class PIIDetectionTests: XCTestCase {
 
@@ -90,7 +83,8 @@ final class PIIDetectionTests: XCTestCase {
     }
 
     func testAmountIsNotMistakenForPostcode() async {
-        // Regression: ohne Lookahead wurde 'Streitwert 50000 Euro' zu [Ort-1].
+        // Regression: without the unit lookahead, '50000 Euro' is masked as a
+        // postcode and city ([Ort-1]).
         let out = await makeGate().mask("Der Streitwert 50000 Euro steht fest.")
         XCTAssertEqual(out.maskedContent, "Der Streitwert 50000 Euro steht fest.")
     }
@@ -101,7 +95,7 @@ final class PIIDetectionTests: XCTestCase {
     }
 
     func testStopwordDoesNotBecomeSurname() async {
-        // 'Herrn Mueller Bescheid' darf nicht 'Mueller Bescheid' als Namen lernen.
+        // 'Herrn Mueller Bescheid' must not yield 'Mueller Bescheid' as a name.
         let out = await makeGate().mask("Herrn Mueller Bescheid geben.")
         XCTAssertTrue(out.maskedContent.contains("Bescheid"), out.maskedContent)
     }
@@ -113,7 +107,6 @@ final class PIIDetectionTests: XCTestCase {
     }
 
     func testNamesakesGetDistinctTokens() async {
-        // Namensvettern-Schutz: gleicher Nachname, verschiedene Personen.
         let gate = makeGate()
         let a = await gate.mask("Frau Anna Schmidt")
         let b = await gate.mask("Herr Bernd Schmidt")
@@ -125,7 +118,7 @@ final class PIIDetectionTests: XCTestCase {
     }
 
     func testSamePersonKeepsStableTokenAcrossCalls() async {
-        // Stabilitaet haelt Antworten kohaerent und erhoeht die Cache-Trefferquote.
+        // Stable tokens keep answers coherent and raise the cache hit rate.
         let gate = makeGate()
         let first = await gate.mask("Frau Anna Schmidt")
         let second = await gate.mask("Anna Schmidt kommt spaeter.")
@@ -134,7 +127,7 @@ final class PIIDetectionTests: XCTestCase {
     }
 }
 
-// MARK: - Steuerung
+// MARK: - Policy controls
 
 final class PIIPolicyTests: XCTestCase {
 
@@ -183,18 +176,18 @@ final class PIIPolicyTests: XCTestCase {
     }
 }
 
-// MARK: - Zusammenspiel mit der Gateway-Policy
+// MARK: - Interaction with the gateway policy
 
 final class PIIDispositionTests: XCTestCase {
 
     func testMaskedContentIsAllowedNotBlocked() async {
-        // Ein PII-Treffer ist kein Verstoss — er wird behoben. Sonst waere jeder
-        // realistische Prompt blockiert.
+        // A PII hit is fixed by masking and is no violation. Otherwise every
+        // realistic prompt would be blocked.
         let out = await makeGate().mask("Frau Anna Schmidt, IBAN DE02120300000000202051")
         let (disposition, risk) = GatewayPolicy.standard.disposition(for: out.scan)
         XCTAssertEqual(disposition, .allowModified)
         XCTAssertEqual(risk, 0, accuracy: 0.0001)
-        XCTAssertFalse(out.scan.findings.isEmpty, "Befunde muessen im Audit sichtbar bleiben")
+        XCTAssertFalse(out.scan.findings.isEmpty, "findings must stay visible in the audit")
     }
 
     func testFindingsCarryPIIRuleIDs() async {
@@ -266,7 +259,6 @@ final class PseudonymVaultTests: XCTestCase {
         let a = await first.mask("Frau Anna Schmidt")
         let tokenA = personToken(a.mapping, for: "Anna Schmidt")
 
-        // Neue Instanz auf derselben Datei -> gleiches Token.
         let second = Pseudonymizer(vault: PseudonymVault(fileURL: url), policy: .gatewayDefault)
         let b = await second.mask("Anna Schmidt meldet sich.")
         let tokenB = personToken(b.mapping, for: "Anna Schmidt")
@@ -276,17 +268,15 @@ final class PseudonymVaultTests: XCTestCase {
     }
 
     func testRestoreReplacesLongestTokenFirst() async {
-        // [Person-1] ist ein Praefix von [Person-10]. Wuerde restore in
-        // Dictionary-Reihenfolge das kurze zuerst ersetzen, zerlegte es das
-        // lange — und der Test waere je Hash-Seed ein Muenzwurf. Zehn Tokens
-        // praegen, dann beide in EINEM Text zurueckuebersetzen.
-        // PseudonymVault ist ein Actor — die Aufrufe muessen awaited werden.
+        // Ten tokens, then `[Person-1]` and `[Person-10]` restored from one text.
+        // `restore` replaces the longest form first, so a shorter form cannot split
+        // a longer one whatever the dictionary order (the hash seed is per process).
         let vault = PseudonymVault(fileURL: nil)
         for index in 1...10 {
             _ = await vault.token(for: "Wert-\(index)", canonical: "person|name-\(index)", category: .person)
         }
         let restored = await vault.restore("A [Person-1] B [Person-10] C")
         XCTAssertEqual(restored, "A Wert-1 B Wert-10 C")
-        XCTAssertFalse(restored.contains("[Person-"), "kein Token darf stehen bleiben")
+        XCTAssertFalse(restored.contains("[Person-"), "no token may remain")
     }
 }

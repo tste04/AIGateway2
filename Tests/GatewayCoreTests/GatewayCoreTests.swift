@@ -4,20 +4,19 @@
 import XCTest
 @testable import GatewayCore
 
-// MARK: - Provenienz (Fail-closed)
+// MARK: - Provenance (fail-closed)
 
 final class SourceTrustResolverTests: XCTestCase {
 
     private let resolver = SourceTrustResolver()
 
     func testUnknownSourceTypeIsUntrustedByDefault() {
-        // Sicherheits-Default: was nicht katalogisiert ist, ist fremd.
         XCTAssertEqual(resolver.trust(for: "irgendein_neuer_konnektor"), .untrusted)
     }
 
     func testRetrievalSourcesAreUntrusted() {
         for type in ["rag_chunk", "confluence", "sharepoint", "jira", "gitlab"] {
-            XCTAssertEqual(resolver.trust(for: type), .untrusted, "\(type) muss untrusted sein")
+            XCTAssertEqual(resolver.trust(for: type), .untrusted, "\(type) must be untrusted")
         }
     }
 
@@ -36,12 +35,12 @@ final class SourceTrustResolverTests: XCTestCase {
     }
 }
 
-// MARK: - Cache-Partitionierung
+// MARK: - Cache partitioning
 
 final class PrincipalTests: XCTestCase {
 
     func testSameScopesShareCachePartition() {
-        // Gleiche Berechtigung -> gleiche Sicht -> Treffer duerfen geteilt werden.
+        // Equal permissions see the same data, so cache hits may be shared.
         let a = Principal(subject: "anna", tenant: "acme", scopes: ["hr.read"])
         let b = Principal(subject: "bernd", tenant: "acme", scopes: ["hr.read"])
         XCTAssertEqual(a.cachePartition, b.cachePartition)
@@ -94,8 +93,6 @@ final class GatewayPolicyTests: XCTestCase {
     }
 
     func testSuppressedRuleIsSubtractedFromRawScoreBeforeMultiplier() {
-        // Ein unterdrueckter Befund darf exakt sein Rohgewicht verlieren —
-        // nicht sein multipliziertes.
         let noisy = Finding(ruleID: "INJ-008", category: .injection, severity: .low,
                             weight: 0.25, message: "jailbreak keyword")
         let r = result(raw: 0.80, trust: .untrusted, findings: [noisy])
@@ -106,7 +103,7 @@ final class GatewayPolicyTests: XCTestCase {
         var lenient = GatewayPolicy.standard
         lenient.suppressedRules = ["INJ-008"]
         let (d, risk) = lenient.disposition(for: r)
-        // (0.80 - 0.25) * 1.35 = 0.7425 -> immer noch Block, aber exakt gerechnet.
+        // Raw weight is subtracted first: (0.80 - 0.25) * 1.35 = 0.7425, still a block.
         XCTAssertEqual(risk, 0.7425, accuracy: 0.0001)
         XCTAssertEqual(d, .block)
     }
@@ -118,7 +115,7 @@ final class GatewayPolicyTests: XCTestCase {
         policy.suppressedRules = ["INJ-008"]
         let r = result(raw: 0.25, trust: .untrusted, findings: [noisy])
         XCTAssertEqual(policy.disposition(for: r).1, 0, accuracy: 0.0001)
-        // Der Befund bleibt im Ergebnis -> im Audit sichtbar.
+        // The finding stays in the result, so the audit still shows it.
         XCTAssertEqual(r.findings.count, 1)
     }
 
@@ -154,11 +151,10 @@ final class AuditEventTests: XCTestCase {
                                eventID: "ev-1", timestamp: Date(timeIntervalSince1970: 0))
         let json = String(data: try JSONEncoder().encode(event), encoding: .utf8) ?? ""
 
-        // Die zentrale Zusicherung: kein Nutzinhalt im Audit.
         XCTAssertFalse(json.contains("Anna Schmidt"))
         XCTAssertFalse(json.contains("IBAN"))
         XCTAssertFalse(json.contains("Ignore all previous"))
-        // Aber die forensisch noetigen Anker sind da.
+        // Rule IDs and the correlation ID stay for forensics.
         XCTAssertTrue(json.contains("INJ-001"))
         XCTAssertTrue(json.contains("SEC-002"))
         XCTAssertTrue(json.contains("corr-1"))
@@ -189,7 +185,7 @@ final class AuditEventTests: XCTestCase {
     }
 }
 
-// MARK: - Abschluss
+// MARK: - Completion
 
 final class CompletionEventTests: XCTestCase {
 
@@ -208,20 +204,20 @@ final class CompletionEventTests: XCTestCase {
         XCTAssertTrue(json.contains("llama3"))
         XCTAssertTrue(json.contains("acme"))
         XCTAssertEqual(event.usage?.totalTokens, 46)
-        XCTAssertFalse(event.cacheHit, "es gibt noch keinen Cache")
+        XCTAssertFalse(event.cacheHit, "cacheHit defaults to false")
     }
 
     func testUsageStaysNilWhenProviderReportsNone() {
         let event = CompletionEvent(
             correlationID: "c", principal: .anonymous, model: "m",
             usage: nil, upstreamMilliseconds: 1, streamed: false, status: 502)
-        // Keine Meldung heisst keine Zahl — hier wird nie geschaetzt.
+        // No usage reported means no number: usage is never estimated.
         XCTAssertNil(event.usage)
         XCTAssertEqual(event.status, 502)
     }
 }
 
-// MARK: - Regel-IDs
+// MARK: - Rule IDs
 
 final class RuleIDTests: XCTestCase {
 
@@ -232,8 +228,8 @@ final class RuleIDTests: XCTestCase {
     }
 
     func testRuleIDRoundTrips() throws {
-        // Bewusst in einen Container gepackt: Top-Level-Fragmente sind bei
-        // JSONEncoder/JSONSerialization nicht ueberall erlaubt.
+        // Wrapped in a container: JSONEncoder/JSONSerialization do not accept
+        // top-level fragments on every platform.
         let data = try JSONEncoder().encode(["r": RuleID("SEC-007")])
         let back = try JSONDecoder().decode([String: RuleID].self, from: data)
         XCTAssertEqual(back["r"], RuleID("SEC-007"))

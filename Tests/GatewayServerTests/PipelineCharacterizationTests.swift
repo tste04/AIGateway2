@@ -6,11 +6,10 @@ import GatewayCore
 import InputFirewall
 @testable import GatewayServer
 
-// MARK: - Charakterisierung: die Stufenfolge als Vertrag
+// MARK: - Characterization: stage order as a contract
 //
-// Diese Tests beschreiben, was IST — als Sicherungsseil fuer den Umbau des
-// Stufen-Abschlusses. Nach dem Refactoring muss exakt dieselbe Folge
-// herauskommen, Zeichen fuer Zeichen.
+// These tests pin the observable stage sequence, so that changes to the
+// pipeline internals cannot alter it unnoticed.
 
 final class PipelineCharacterizationTests: XCTestCase {
 
@@ -40,7 +39,7 @@ final class PipelineCharacterizationTests: XCTestCase {
     }
 
     func testFullStackRunsInTheBindingOrder() async {
-        // Alle Stufen aktiv: die Reihenfolge aus DECISIONS, vollstaendig.
+        // All stages active: the complete order, see docs/architecture.md.
         let outcome = await pipeline(malware: true, pii: true, dlp: true,
                                      cache: SemanticCache(policy: .on))
             .process(request(attachment: true), principal: .anonymous)
@@ -50,7 +49,7 @@ final class PipelineCharacterizationTests: XCTestCase {
     }
 
     func testEachOptionalStageDropsOutCleanly() async {
-        // Jede Teilmenge behaelt die relative Ordnung der verbleibenden Stufen.
+        // Every subset keeps the relative order of the remaining stages.
         let combinations: [(malware: Bool, pii: Bool, dlp: Bool, expected: [String])] = [
             (false, false, false, ["injection"]),
             (true, false, false, ["malware", "injection"]),
@@ -62,53 +61,53 @@ final class PipelineCharacterizationTests: XCTestCase {
             let outcome = await pipeline(malware: combo.malware, pii: combo.pii, dlp: combo.dlp)
                 .process(request(attachment: combo.malware), principal: .anonymous)
             XCTAssertEqual(outcome.decision.timings.map(\.stage), combo.expected,
-                           "Kombination \(combo)")
+                           "combination \(combo)")
         }
     }
 
     func testMalwareStageIsSkippedWithoutAttachments() async {
-        // Konfiguriert, aber ohne Anhang: die Stufe laeuft nicht und taucht
-        // auch nicht in den Zeiten auf.
+        // Configured but no attachment: the stage does not run and has no
+        // timing entry.
         let outcome = await pipeline(malware: true).process(request(), principal: .anonymous)
         XCTAssertEqual(outcome.decision.timings.map(\.stage), ["injection"])
     }
 
-    // MARK: Budget je Stufe
+    // MARK: Stage budget
 
     func testFailOpenLetsThroughButMarksEveryStageAndTheDecision() async {
-        // Budget 0: jede Stufe reisst es. failOpen laesst durch — aber das
-        // Durchlassen ist eine ungeprueft getroffene Entscheidung und muss als
-        // `degraded` im Audit stehen, je Stufe und im Ganzen.
+        // Budget 0: every stage exceeds it. failOpen lets the request through,
+        // but that decision was made without a complete scan and must show as
+        // `degraded` in the audit, per stage and overall.
         let outcome = await pipeline(malware: true, pii: true, dlp: true,
                                      budget: 0, failureMode: .failOpen)
             .process(request(attachment: true), principal: .anonymous)
 
-        XCTAssertNotNil(outcome.forward, "failOpen blockt nicht")
+        XCTAssertNotNil(outcome.forward, "failOpen does not block")
         XCTAssertTrue(outcome.decision.degraded)
         XCTAssertEqual(outcome.decision.timings.count, 4)
         for timing in outcome.decision.timings {
-            XCTAssertTrue(timing.timedOut, "Stufe \(timing.stage) muss ihr Budget gerissen haben")
+            XCTAssertTrue(timing.timedOut, "stage \(timing.stage) must have exceeded its budget")
         }
         XCTAssertFalse(outcome.decision.findings.contains { $0.ruleID == "GW-002" },
-                       "failOpen erzeugt keinen Block-Befund")
+                       "failOpen produces no block finding")
     }
 
     func testFailClosedStopsAtTheFirstStageOverBudget() async {
-        // failClosed: die ERSTE Stufe ueber Budget beendet den Lauf — spaetere
-        // Stufen laufen gar nicht erst. Ohne Anhang ist das die Injection.
+        // failClosed: the first stage over budget ends the run and later
+        // stages do not start. Without an attachment that stage is injection.
         let outcome = await pipeline(pii: true, dlp: true, budget: 0)
             .process(request(), principal: .anonymous)
 
         XCTAssertEqual(outcome.decision.disposition, .block)
         XCTAssertTrue(outcome.decision.findings.contains { $0.ruleID == "GW-002" })
         XCTAssertEqual(outcome.decision.timings.map(\.stage), ["injection"],
-                       "nach dem Budget-Block darf keine weitere Stufe laufen")
+                       "no further stage may run after the budget block")
         XCTAssertNil(outcome.forward)
     }
 
     func testFailClosedStopsAtMalwareWhenAttachmentsArePresent() async {
-        // Mit Anhang ist die Malware-Stufe die erste — und damit die, an der
-        // der Budget-Block greift.
+        // With an attachment the malware stage runs first, so the budget
+        // block applies there.
         let outcome = await pipeline(malware: true, pii: true, budget: 0)
             .process(request(attachment: true), principal: .anonymous)
 
@@ -118,7 +117,7 @@ final class PipelineCharacterizationTests: XCTestCase {
     }
 }
 
-// MARK: - Provider-Strom-Zustand ueber Chunk-Grenzen
+// MARK: - Provider stream state across chunk boundaries
 
 final class ProviderStreamCollectorTests: XCTestCase {
 
@@ -126,8 +125,8 @@ final class ProviderStreamCollectorTests: XCTestCase {
         let state = ProviderDownstream.collector(for: OpenAIAdapter())
 
         let whole = state.consume(Data("data: {\"choices\":[{\"delta\":{\"content\":\"Hal\"}}]}\n\n".utf8))
-        // Eine ueber zwei Chunks zerrissene Ereigniszeile liefert erst beim
-        // zweiten Chunk — und dann genau einmal.
+        // An event line split across two chunks yields its delta with the
+        // second chunk, exactly once.
         let half = state.consume(Data("data: {\"choices\":[{\"delta\":{\"con".utf8))
         let rest = state.consume(Data("tent\":\"lo\"}}]}\n\n".utf8))
 
@@ -137,8 +136,8 @@ final class ProviderStreamCollectorTests: XCTestCase {
     }
 
     func testSplitUsageReportsAreMerged() {
-        // Manche Dialekte melden Eingabe- und Ausgabe-Verbrauch in
-        // verschiedenen Ereignissen; der Zustand vereinigt sie feldweise.
+        // Some dialects report input and output usage in separate events.
+        // The collector merges them field by field.
         let state = ProviderDownstream.collector(for: OpenAIAdapter())
         _ = state.consume(Data("data: {\"usage\":{\"prompt_tokens\":7}}\n\n".utf8))
         _ = state.consume(Data("data: {\"usage\":{\"completion_tokens\":9}}\n\n".utf8))
@@ -151,10 +150,10 @@ final class ProviderStreamCollectorTests: XCTestCase {
     }
 }
 
-// MARK: - Bibliotheksoberflaeche ohne interne Verwendung
+// MARK: - Library surface without internal use
 //
-// Diese Symbole benutzt das Gateway selbst nicht — sie sind fuer Einbetter da.
-// Ohne Test braechen sie unbemerkt; genau deshalb steht hier je einer.
+// The gateway does not use these symbols itself. They exist for hosts that
+// embed the library, so each gets one test to keep it from breaking unnoticed.
 
 final class LibrarySurfaceTests: XCTestCase {
 
@@ -165,7 +164,7 @@ final class LibrarySurfaceTests: XCTestCase {
         ])
         let upper = request.mappingContents { $0.uppercased() }
         XCTAssertEqual(upper.messages.map(\.content), ["A", "B"])
-        XCTAssertEqual(upper.messages.map(\.role), [.system, .user], "Rollen bleiben stehen")
+        XCTAssertEqual(upper.messages.map(\.role), [.system, .user], "roles stay unchanged")
     }
 
     func testLastUserMessageSkipsTrailingAssistantTurns() {
@@ -214,6 +213,6 @@ final class LibrarySurfaceTests: XCTestCase {
         let extended = await pipeline.extendSession(correlationID: "c-extend", partition: "-|")
         let foreign = await pipeline.extendSession(correlationID: "c-extend", partition: "andere|")
         XCTAssertTrue(extended)
-        XCTAssertFalse(foreign, "fremde Partition verlaengert nicht")
+        XCTAssertFalse(foreign, "another partition must not extend the session")
     }
 }

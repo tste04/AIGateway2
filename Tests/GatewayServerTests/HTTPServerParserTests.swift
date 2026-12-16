@@ -9,18 +9,15 @@ import Darwin
 import Glibc
 #endif
 
-// MARK: - Loopback-Client fuer Socket-Tests
+// MARK: - Loopback client for socket tests
 //
-// Der HTTP-Parser und die Haertungspfade (413, Query-Strip, malformte
-// Request-Line) sind reine Byte-Logik mit mehreren Zweigen und liefen bisher
-// ungeprueft: die Service-Tests bauen `HTTPRequest` direkt und umgehen den
-// Parser. Diese Tests fahren echte Sockets und nageln das Verhalten fest,
-// bevor der Slowloris-Fix (M8) und die 400-Ablehnung (Transfer-Encoding) es
-// anfassen.
+// The service tests build `HTTPRequest` directly and bypass the parser. These
+// tests use real sockets to pin the parser and its hardening paths: 400 on a
+// malformed request line, 413, query stripping, rejected Transfer-Encoding.
 
 enum LoopbackClient {
 
-    /// Verbindet auf 127.0.0.1:port. `-1` bei Fehlschlag.
+    /// Connects to 127.0.0.1:port. Returns `-1` on failure.
     static func connect(_ port: UInt16) -> Int32 {
         #if canImport(Darwin)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -49,7 +46,7 @@ enum LoopbackClient {
         _ = text.withCString { write(fd, $0, strlen($0)) }
     }
 
-    /// Liest bis zum Verbindungsschluss (der Server sendet `Connection: close`).
+    /// Reads until the connection closes (the server sends `Connection: close`).
     static func readAll(_ fd: Int32) -> String {
         var buffer = [UInt8](repeating: 0, count: 4096)
         var received = Data()
@@ -61,7 +58,7 @@ enum LoopbackClient {
         return String(data: received, encoding: .utf8) ?? ""
     }
 
-    /// Startet einen Server auf einem freien Port und gibt (Server, Port).
+    /// Starts a server on a free port and returns (server, port).
     static func serve(maxBodyBytes: Int = 1_000_000,
                       handler: @escaping HTTPServer.Handler) throws -> (HTTPServer, UInt16) {
         var lastError: Error = GatewayServerError.unsupported("no port tried")
@@ -74,8 +71,7 @@ enum LoopbackClient {
     }
 }
 
-/// Faengt die geparste Anfrage ein, damit Tests pruefen koennen, was der Parser
-/// an den Handler gereicht hat.
+/// Captures the parsed request so tests can check what the handler received.
 private final class ParsedBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: HTTPRequest?
@@ -99,8 +95,8 @@ final class HTTPServerParserTests: XCTestCase {
         let response = LoopbackClient.readAll(fd)
         close(fd)
 
-        XCTAssertTrue(response.contains("400"), "Antwort war: \(response)")
-        XCTAssertNil(box.get(), "eine kaputte Request-Line darf den Handler nicht erreichen")
+        XCTAssertTrue(response.contains("400"), "response was: \(response)")
+        XCTAssertNil(box.get(), "a malformed request line must not reach the handler")
     }
 
     func testOversizedBodyGets413BeforeReachingHandler() throws {
@@ -113,17 +109,16 @@ final class HTTPServerParserTests: XCTestCase {
 
         let fd = LoopbackClient.connect(port)
         XCTAssertGreaterThanOrEqual(fd, 0)
-        // Angekuendigte Groesse ueber der Grenze — das ist der Fallstrick, der
-        // im Server extra kommentiert ist: gegen Content-Length pruefen, nicht
-        // nur gegen das bereits Gelesene.
+        // The declared size exceeds the limit: the server must check
+        // Content-Length, not only the bytes read so far.
         let body = String(repeating: "x", count: 200)
         LoopbackClient.send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n"
             + "Content-Length: 200\r\n\r\n\(body)")
         let response = LoopbackClient.readAll(fd)
         close(fd)
 
-        XCTAssertTrue(response.contains("413"), "Antwort war: \(response)")
-        XCTAssertNil(box.get(), "ein zu grosser Rumpf darf den Handler nicht erreichen")
+        XCTAssertTrue(response.contains("413"), "response was: \(response)")
+        XCTAssertNil(box.get(), "an oversized body must not reach the handler")
     }
 
     func testQueryStringIsStrippedFromPath() throws {
@@ -142,12 +137,12 @@ final class HTTPServerParserTests: XCTestCase {
         close(fd)
 
         XCTAssertEqual(box.get()?.path, "/v1/chat/completions",
-                       "der Query-String muss vor dem Routing entfernt sein")
+                       "the query string must be stripped before routing")
     }
 
     func testTransferEncodingIsRejected() throws {
-        // chunked wird nicht beherrscht; gegen einen Proxy waere ein
-        // Transfer-Encoding ein CL/TE-Desync-Vektor.
+        // Chunked bodies are not supported, and behind a proxy an accepted
+        // Transfer-Encoding would be a CL/TE desync vector.
         let box = ParsedBox()
         let (server, port) = try LoopbackClient.serve { request, conn in
             box.set(request); conn.respond(status: 200, json: ["ok": true])
@@ -159,7 +154,7 @@ final class HTTPServerParserTests: XCTestCase {
             + "Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
         let response = LoopbackClient.readAll(fd)
         close(fd)
-        XCTAssertTrue(response.contains("400"), "Antwort war: \(response)")
+        XCTAssertTrue(response.contains("400"), "response was: \(response)")
         XCTAssertNil(box.get())
     }
 
@@ -175,7 +170,7 @@ final class HTTPServerParserTests: XCTestCase {
             + "Content-Length: 3\r\nContent-Length: 10\r\n\r\nabc")
         let response = LoopbackClient.readAll(fd)
         close(fd)
-        XCTAssertTrue(response.contains("400"), "Antwort war: \(response)")
+        XCTAssertTrue(response.contains("400"), "response was: \(response)")
         XCTAssertNil(box.get())
     }
 
@@ -189,13 +184,13 @@ final class HTTPServerParserTests: XCTestCase {
 
         let fd = LoopbackClient.connect(port)
         XCTAssertGreaterThanOrEqual(fd, 0)
-        // Gross-/Kleinschreibung gemischt: der Parser faltet auf lowercase.
+        // Mixed case: the parser folds header names to lowercase.
         LoopbackClient.send(fd, "POST /x HTTP/1.1\r\nHOST: y\r\nContent-LENGTH: 3\r\n\r\nabc")
         _ = LoopbackClient.readAll(fd)
         close(fd)
 
         XCTAssertEqual(box.get()?.header("content-length"), "3")
-        XCTAssertEqual(box.get()?.header("Content-Length"), "3", "header(_:) faltet selbst")
+        XCTAssertEqual(box.get()?.header("Content-Length"), "3", "header(_:) folds the name itself")
         XCTAssertEqual(box.get()?.body.count, 3)
     }
 }

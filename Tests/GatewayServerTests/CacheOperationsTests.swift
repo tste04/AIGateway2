@@ -5,10 +5,10 @@ import XCTest
 import GatewayCore
 @testable import GatewayServer
 
-// MARK: - Betrieb des Caches: Quote, Verdraengung, Invalidierung, Abzug
+// MARK: - Cache operations: hit rate, eviction, invalidation, snapshot
 //
-// `await` steht durchgehend in einer lokalen Bindung und nie direkt in einem
-// `XCTAssert…`: dessen Argument ist eine Autoclosure ohne Nebenlaeufigkeit.
+// `await` always sits in a local binding, never inside an `XCTAssert…` call:
+// the assertion argument is an autoclosure, which cannot await.
 
 final class CacheOperationsTests: XCTestCase {
 
@@ -27,15 +27,15 @@ final class CacheOperationsTests: XCTestCase {
         await cache.lookup(key: key, embedding: nil, entities: EntitySignature(terms: []))
     }
 
-    // MARK: Trefferquote
+    // MARK: Hit rate
 
     func testHitRateCountsWhatItSays() async {
         let cache = SemanticCache(policy: .on)
         await fill(cache, key("p", "eins"))
 
-        _ = await lookup(cache, key("p", "eins"))     // Treffer
-        _ = await lookup(cache, key("p", "zwei"))     // Fehltreffer
-        _ = await lookup(cache, key("p", "eins"))     // Treffer
+        _ = await lookup(cache, key("p", "eins"))     // hit
+        _ = await lookup(cache, key("p", "zwei"))     // miss
+        _ = await lookup(cache, key("p", "eins"))     // hit
 
         let stats = await cache.statistics()
         XCTAssertEqual(stats.lookups, 3)
@@ -46,13 +46,13 @@ final class CacheOperationsTests: XCTestCase {
     }
 
     func testHitRateIsNilWithoutLookups() {
-        // 0 % waere hier eine Behauptung ueber nichts.
+        // 0 % would be a claim about lookups that never happened.
         XCTAssertNil(CacheStatistics().hitRate)
     }
 
     func testStatisticsCarryNoContent() async {
-        // Eine Metrik, die Prompts traegt, ist ein Leck mit Dashboard. Der Typ
-        // hat schlicht kein Feld dafuer — nachgewiesen ueber die Kodierung.
+        // A metric that carries prompts is a leak, so the encoded statistics must
+        // contain no content.
         let cache = SemanticCache(policy: .on)
         await fill(cache, key("p", "geheime frage"), content: "geheime antwort")
         _ = await lookup(cache, key("p", "geheime frage"))
@@ -63,11 +63,11 @@ final class CacheOperationsTests: XCTestCase {
         XCTAssertFalse(text.contains("geheime"))
     }
 
-    // MARK: Verdraengung je Partition
+    // MARK: Eviction per partition
 
     func testOnePartitionCannotEvictAnother() async {
-        // Der Nachbarschaftsschaden: viel schreiben und damit die Eintraege
-        // aller anderen wertlos machen.
+        // Noisy neighbor: heavy writes by one partition must not evict the
+        // entries of the others.
         let cache = SemanticCache(policy: SemanticCachePolicy(
             enabled: true, maxEntries: 100, maxEntriesPerPartition: 2))
 
@@ -78,8 +78,8 @@ final class CacheOperationsTests: XCTestCase {
 
         let quiet = await lookup(cache, key("ruhig", "frage"))
         let loud = await cache.count(partition: "laut")
-        XCTAssertNotNil(quiet, "der leise Mandant behaelt seinen Eintrag")
-        XCTAssertEqual(loud, 2, "der laute bleibt in seinem Kontingent")
+        XCTAssertNotNil(quiet, "the quiet tenant keeps its entry")
+        XCTAssertEqual(loud, 2, "the loud tenant stays within its quota")
     }
 
     func testGlobalCapStillHolds() async {
@@ -100,11 +100,11 @@ final class CacheOperationsTests: XCTestCase {
         XCTAssertEqual(stats.evictions, 3)
     }
 
-    // MARK: Invalidierung
+    // MARK: Invalidation
 
     func testInvalidatingAPartitionLeavesOthersAlone() async {
-        // Der Griff fuer „Mandant hat seine Berechtigung verloren". Die Frist
-        // hilft dort nicht: sie ist ein Zeitmass, kein Ereignis.
+        // Covers a tenant losing its permission. The TTL cannot handle that: it
+        // measures time and does not react to an event.
         let cache = SemanticCache(policy: .on)
         await fill(cache, key("a", "frage"))
         await fill(cache, key("b", "frage"))
@@ -119,8 +119,7 @@ final class CacheOperationsTests: XCTestCase {
     }
 
     func testInvalidatingAModelLeavesOthersAlone() async {
-        // Antworten eines abgeloesten Modells sind nicht alt, sondern von
-        // jemand anderem.
+        // Answers of a replaced model are not stale, they are from another model.
         let cache = SemanticCache(policy: .on)
         await fill(cache, key("p", "frage", model: "alt"))
         await fill(cache, key("p", "frage", model: "neu"))
@@ -146,7 +145,7 @@ final class CacheOperationsTests: XCTestCase {
         XCTAssertEqual(remaining, 2)
     }
 
-    // MARK: Abzug
+    // MARK: Snapshot
 
     func testSnapshotRoundTripsIncludingVectors() async {
         let cache = SemanticCache(policy: .on)
@@ -155,7 +154,7 @@ final class CacheOperationsTests: XCTestCase {
                           embedding: [0.1, 0.9],
                           entities: EntitySignature(terms: ["q3"]))
 
-        // Ueber JSON, weil genau das der Zweck des Abzugs ist.
+        // Through JSON, because serialization is the purpose of a snapshot.
         let snapshot = await cache.snapshot()
         let coded = try! JSONDecoder().decode(
             CacheSnapshot.self, from: try! JSONEncoder().encode(snapshot))
@@ -170,7 +169,7 @@ final class CacheOperationsTests: XCTestCase {
     }
 
     func testRestoreDropsExpiredEntriesInsteadOfReviving() async {
-        // Sonst verlaengerte jeder Neustart jede Frist.
+        // Otherwise every restart would extend every TTL.
         let stale = CacheSnapshot(entries: [CacheSnapshot.Item(
             partition: "p", model: "m", prompt: "frage", temperature: nil, maxTokens: nil,
             response: ChatResponse(model: "m", content: "alt"), embedding: nil,
@@ -198,12 +197,12 @@ final class CacheOperationsTests: XCTestCase {
     }
 }
 
-// MARK: - Die Pipeline reicht Metrik und Invalidierung durch
+// MARK: - Pipeline passes statistics and invalidation through
 
 final class PipelineCacheControlTests: XCTestCase {
 
     func testStatisticsAreNilWithoutACache() async {
-        // Kein Cache und ein Cache ohne Treffer sind verschiedene Aussagen.
+        // No cache and a cache without hits are different statements.
         let pipeline = GatewayPipeline(policy: .standard)
         let stats = await pipeline.cacheStatistics()
         XCTAssertNil(stats)

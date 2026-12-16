@@ -66,8 +66,8 @@ final class FileQuarantineSinkTests: XCTestCase {
     }
 
     func testUnwritableTargetFailsAtInitNotAtFirstIncident() throws {
-        // Fail-closed: der Pfad ist eine DATEI, kein Verzeichnis — der
-        // Konstruktor muss werfen, nicht der erste Vorfall still verloren gehen.
+        // Fail-closed: the path is a file, not a directory. The initializer must
+        // throw instead of silently losing the first sample.
         try FileManager.default.createDirectory(at: directory,
                                                 withIntermediateDirectories: true)
         let blocked = directory.appendingPathComponent("occupied")
@@ -78,12 +78,12 @@ final class FileQuarantineSinkTests: XCTestCase {
     func testExpiredFilesVanishOnNextStore() async throws {
         let sink = try FileQuarantineSink(directory: directory)
         await sink.store(sample("old", retention: 60))
-        // 90 Sekunden spaeter ist "old" abgelaufen; das Schreiben von "new"
-        // muss es entfernen — die Frist haengt nicht an einem externen Cron.
+        // 90 seconds later "old" has expired and storing "new" must remove it:
+        // retention does not depend on an external cron job.
         await sink.store(sample("new", at: t0.addingTimeInterval(90)))
 
         let files = try storedFiles()
-        XCTAssertEqual(files.count, 1, "der abgelaufene Vorfall ist geloescht")
+        XCTAssertEqual(files.count, 1, "the expired sample is deleted")
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let survivor = try decoder.decode(QuarantineSample.self,
@@ -96,7 +96,7 @@ final class FileQuarantineSinkTests: XCTestCase {
         await sink.store(sample("only", retention: 60))
         await sink.sweep(now: t0.addingTimeInterval(120))
         XCTAssertTrue(try storedFiles().isEmpty,
-                      "auch ohne neuen Vorfall haelt die Senke ihre Frist")
+                      "the sink enforces retention even without a new sample")
     }
 
     func testForeignFilesAreNeverDeleted() async throws {
@@ -106,7 +106,7 @@ final class FileQuarantineSinkTests: XCTestCase {
         await sink.store(sample("x", retention: 60))
         await sink.sweep(now: t0.addingTimeInterval(120))
         XCTAssertTrue(FileManager.default.fileExists(atPath: foreign.path),
-                      "nur Dateien nach eigenem Schema werden angefasst")
+                      "only files matching the sink's own naming scheme are touched")
     }
 
     func testCapDropsOldestExpiryFirst() async throws {
@@ -120,31 +120,29 @@ final class FileQuarantineSinkTests: XCTestCase {
         let kept = try storedFiles()
             .map { try decoder.decode(QuarantineSample.self, from: Data(contentsOf: $0)) }
             .map(\.correlationID).sorted()
-        XCTAssertEqual(kept, ["b", "c"], "die aelteste Frist faellt zuerst")
+        XCTAssertEqual(kept, ["b", "c"], "the earliest expiry is dropped first")
     }
 
     func testCountsDetailNeverPutsTextOnDisk() async throws {
-        // Die Sicherheitsinvariante der Stufe `counts`: kein Text. Geprueft
-        // gegen die ROHEN Bytes auf der Platte, nicht gegen das Modell —
-        // genau dort wuerde ein Kodierfehler die Invariante brechen.
+        // Security invariant of detail level `counts`: no text. Checked against
+        // the raw bytes on disk rather than the model, because that is where an
+        // encoding bug would break the invariant.
         let sink = try FileQuarantineSink(directory: directory)
         await sink.store(sample("only", detail: .counts, content: nil))
 
         let raw = try String(decoding: Data(contentsOf: storedFiles()[0]),
                              as: UTF8.self)
-        XCTAssertFalse(raw.contains("Ignore"), "kein Prompt-Text auf Platte")
+        XCTAssertFalse(raw.contains("Ignore"), "no prompt text on disk")
         XCTAssertFalse(raw.contains("\"content\""),
-                       "auf Stufe counts existiert nicht einmal das Feld")
-        XCTAssertTrue(raw.contains("INJ-001"), "die Regel-IDs dagegen schon")
+                       "at detail level counts the field does not even exist")
+        XCTAssertTrue(raw.contains("INJ-001"), "the rule IDs are present")
     }
 
     func testWriteFailureIsCountedNotSwallowed() async throws {
         let sink = try FileQuarantineSink(directory: directory)
-        // Nach dem Start verschwindet das Verzeichnis — der naechste Vorfall
-        // kann nicht geschrieben werden und muss den Zaehler erhoehen.
+        // After startup a file replaces the directory, so the next atomic write
+        // fails and must increase the failure counter.
         try FileManager.default.removeItem(at: directory)
-        // Ein nicht anlegbarer Pfad: an der Stelle des Verzeichnisses liegt
-        // jetzt eine Datei, atomares Schreiben darunter schlaegt fehl.
         try Data("blocker".utf8).write(to: directory)
         defer { try? FileManager.default.removeItem(at: directory) }
 

@@ -5,11 +5,10 @@ import XCTest
 import GatewayCore
 @testable import GatewayServer
 
-// MARK: - Rate-Guard
+// MARK: - Rate guard
 //
-// `await` steht hier durchgehend in einer lokalen Bindung und nie direkt in
-// einem `XCTAssert…`: dessen Argument ist eine Autoclosure ohne
-// Nebenlaeufigkeit.
+// Every `await` is bound to a local first and never appears inside an
+// `XCTAssert…` call: the assertion argument is a non-async autoclosure.
 
 final class RateGuardTests: XCTestCase {
 
@@ -43,21 +42,21 @@ final class RateGuardTests: XCTestCase {
             XCTAssertEqual(verdict, .allowed)
         }
         let fourth = await rate.admit(alice, now: now)
-        XCTAssertTrue(isLimited(fourth), "der vierte Aufruf muss abgewiesen werden")
+        XCTAssertTrue(isLimited(fourth), "the fourth call must be rejected")
     }
 
     func testSubjectsDoNotShareABudget() async {
-        // Der Punkt der Subject-Schluesselung: die Partition ist absichtlich
-        // geteilt, das Kontingent darf es nicht sein.
+        // Buckets are keyed by subject: the cache partition is shared on
+        // purpose, the quota must not be.
         let rate = guardWith { $0.burst = 1; $0.requestsPerInterval = 0 }
         let now = Date()
         let forAlice = await rate.admit(alice, now: now)
         let forBob = await rate.admit(bob, now: now)
 
         XCTAssertEqual(forAlice, .allowed)
-        XCTAssertEqual(forBob, .allowed, "Bob zahlt nicht fuer Alices Verbrauch")
+        XCTAssertEqual(forBob, .allowed, "Bob does not pay for Alice's usage")
         XCTAssertEqual(alice.cachePartition, bob.cachePartition,
-                       "beide teilen sich die Cache-Partition — genau darum geht es")
+                       "both share the cache partition, which is the case under test")
     }
 
     func testSameSubjectInDifferentTenantsIsADifferentCaller() async {
@@ -75,17 +74,17 @@ final class RateGuardTests: XCTestCase {
 
         let first = await rate.admit(alice, now: start)
         let second = await rate.admit(alice, now: start)
-        // Eine Sekunde spaeter ist genau ein Token nachgefuellt.
+        // One second later exactly one token has been refilled.
         let third = await rate.admit(alice, now: start.addingTimeInterval(1))
 
         XCTAssertEqual(first, .allowed)
-        XCTAssertTrue(isLimited(second), "sofort danach ist der Eimer leer")
+        XCTAssertTrue(isLimited(second), "the bucket is empty right afterwards")
         XCTAssertEqual(third, .allowed)
     }
 
     func testRefillIsCappedAtBurst() async {
         let rate = guardWith { $0.burst = 2; $0.requestsPerInterval = 60; $0.interval = 60 }
-        // Eine Stunde Pause fuellt nicht mehr als den Eimer.
+        // An hour of idle time refills no more than one full bucket.
         let later = Date().addingTimeInterval(3600)
         let first = await rate.admit(alice, now: later)
         let second = await rate.admit(alice, now: later)
@@ -93,7 +92,7 @@ final class RateGuardTests: XCTestCase {
 
         XCTAssertEqual(first, .allowed)
         XCTAssertEqual(second, .allowed)
-        XCTAssertTrue(isLimited(third), "mehr als burst darf nicht angespart werden")
+        XCTAssertTrue(isLimited(third), "no more than burst may accumulate")
     }
 
     func testRetryAfterIsComputedNotGuessed() async {
@@ -103,37 +102,35 @@ final class RateGuardTests: XCTestCase {
         let verdict = await rate.admit(alice, now: now)
 
         guard case .limited(let retryAfter) = verdict else {
-            return XCTFail("erwartet abgewiesen")
+            return XCTFail("expected a rejection")
         }
-        // Ein Token je 10 Sekunden, der Eimer ist bei 0 — also 10 Sekunden.
+        // One token per 10 seconds and an empty bucket give 10 seconds.
         XCTAssertEqual(retryAfter, 10, accuracy: 0.001)
     }
 
     func testRetryAfterIsNeverZero() async {
-        // Abrunden wuerde den Client in die naechste Absage schicken.
+        // Rounding down would send the client straight into the next rejection.
         let rate = guardWith { $0.burst = 1; $0.requestsPerInterval = 1000; $0.interval = 1 }
         let now = Date()
         _ = await rate.admit(alice, now: now)
         let verdict = await rate.admit(alice, now: now)
 
         guard case .limited(let retryAfter) = verdict else {
-            return XCTFail("erwartet abgewiesen")
+            return XCTFail("expected a rejection")
         }
         XCTAssertGreaterThanOrEqual(retryAfter, 1)
     }
 
     func testChurnCannotResetAThrottledBucket() async {
-        // Der Angriff, gegen den `makeRoom` steht: genug fremde Subjects
-        // erzeugen, bis der eigene, leergelaufene Eimer verdraengt wird und
-        // voll zurueckkommt.
+        // The attack `makeRoom` defends against: create enough other subjects
+        // until the caller's own drained bucket is evicted and comes back full.
         let rate = guardWith { $0.burst = 1; $0.requestsPerInterval = 0; $0.maxTrackedSubjects = 4 }
         let now = Date()
         let first = await rate.admit(alice, now: now)
         let throttled = await rate.admit(alice, now: now)
         XCTAssertEqual(first, .allowed)
-        XCTAssertTrue(isLimited(throttled), "Alice ist gedrosselt")
+        XCTAssertTrue(isLimited(throttled), "Alice is throttled")
 
-        // Die Buchhaltung mit fremden Namen fluten.
         for index in 0..<40 {
             _ = await rate.admit(Principal(subject: "flood-\(index)", tenant: "acme"), now: now)
         }
@@ -141,13 +138,13 @@ final class RateGuardTests: XCTestCase {
         let stillThrottled = await rate.admit(alice, now: now)
         let tracked = await rate.count()
         XCTAssertTrue(isLimited(stillThrottled),
-                      "Alice muss gedrosselt BLEIBEN — sonst ist die Verdraengung das Schlupfloch")
-        XCTAssertLessThanOrEqual(tracked, 5, "die Buchhaltung bleibt gedeckelt")
+                      "Alice must stay throttled, otherwise eviction is the loophole")
+        XCTAssertLessThanOrEqual(tracked, 5, "the number of tracked buckets stays capped")
     }
 
     func testFullBucketsAreTheOnesEvicted() async {
-        // Ein voller Eimer ist informationsgleich mit keinem Eimer. Sind alle
-        // angebrochen, wird abgewiesen statt zugelassen — fail-closed.
+        // A full bucket carries the same information as no bucket. If every
+        // bucket is partly used, the new caller is rejected (fail-closed).
         let rate = guardWith { $0.burst = 2; $0.requestsPerInterval = 0; $0.maxTrackedSubjects = 2 }
         let now = Date()
         _ = await rate.admit(Principal(subject: "one"), now: now)

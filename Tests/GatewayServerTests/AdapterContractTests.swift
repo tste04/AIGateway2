@@ -5,11 +5,10 @@ import XCTest
 import GatewayCore
 @testable import GatewayServer
 
-// MARK: - Adapter-Vertraege: Ausgabepfade und Ablehnungen
+// MARK: - Adapter contracts: encode paths and rejections
 //
-// Die Encode-Seiten und die Ablehnung semantik-aendernder Felder liefen je
-// Dialekt bisher ungeprueft. Diese Tests nageln sie fest, bevor spaetere
-// Bausteine (Secret-Redaktion, Trust-Deckel) die Adapter beruehren.
+// Pins, per dialect, the encode side and the rejection of fields that change
+// the request semantics.
 
 final class AdapterRejectionTests: XCTestCase {
 
@@ -23,37 +22,36 @@ final class AdapterRejectionTests: XCTestCase {
         return d
     }
 
-    // Ein still verworfenes semantik-aenderndes Feld liefert eine Antwort auf
-    // eine ANDERE Anfrage als die gestellte — deshalb Ablehnung, nicht Ignorieren.
+    // Silently dropping a field that changes semantics would answer a different
+    // request than the one asked, so such fields are rejected, not ignored.
     func testOpenAIRejectsEachSemanticField() throws {
         for field in ["tools", "tool_choice", "functions", "function_call", "response_format"] {
             XCTAssertThrowsError(try decode(OpenAIAdapter(), minimal([field: ["x"]])),
-                                 "OpenAI muss '\(field)' abweisen")
+                                 "OpenAI must reject '\(field)'")
         }
     }
 
     func testAnthropicRejectsToolFields() throws {
         for field in ["tools", "tool_choice"] {
             XCTAssertThrowsError(try decode(AnthropicAdapter(), minimal([field: ["x"]])),
-                                 "Anthropic muss '\(field)' abweisen")
+                                 "Anthropic must reject '\(field)'")
         }
     }
 
     func testOllamaRejectsToolsAndFormat() throws {
         for field in ["tools", "format"] {
             XCTAssertThrowsError(try decode(OllamaAdapter(), minimal([field: "json"])),
-                                 "Ollama muss '\(field)' abweisen")
+                                 "Ollama must reject '\(field)'")
         }
     }
 
     func testHarmlessFieldsAreAccepted() throws {
-        // Gegenprobe: was die Semantik NICHT aendert, darf nicht abgewiesen werden.
         let request = try decode(OpenAIAdapter(), minimal(["user": "abc", "temperature": 0.2]))
         XCTAssertEqual(request.temperature, 0.2)
     }
 
-    // Binaere Inhaltsbloecke: heute Ablehnung (die Box traegt nur Text). Das ist
-    // eine fail-closed Naht wie das abgewiesene `tools` — nicht still verwerfen.
+    // Binary content blocks are rejected because the gateway carries text only.
+    // Like `tools`, they fail closed instead of being dropped silently.
     func testBinaryContentBlockIsRejectedNotDropped() throws {
         let block: [String: Any] = [
             "role": "user",
@@ -64,18 +62,18 @@ final class AdapterRejectionTests: XCTestCase {
         ]
         XCTAssertThrowsError(
             try decode(OpenAIAdapter(), ["model": "m", "messages": [block]]),
-            "ein Bildblock ohne text-Feld muss abgewiesen werden, nicht stillschweigend verschwinden"
+            "an image block without a text field must be rejected, not silently dropped"
         ) { error in
             guard case GatewayServerError.unsupported = error else {
-                return XCTFail("erwartet .unsupported, bekommen: \(error)")
+                return XCTFail("expected .unsupported, got: \(error)")
             }
         }
     }
 
     func testBlockWithBothTextAndBinaryIsStillRejected() throws {
-        // Der eigentliche M9-Fall: ein Bildblock, der zusaetzlich ein text-Feld
-        // traegt, rutschte an der alten "hat kein text"-Pruefung vorbei und das
-        // Binaere wurde still verworfen. Positive Erkennung faengt ihn.
+        // Regression: an image block that also carries a text field must not pass
+        // as text with its binary part dropped. Binary blocks are detected by
+        // their type, not by a missing text field.
         let block: [String: Any] = [
             "role": "user",
             "content": [
@@ -83,7 +81,7 @@ final class AdapterRejectionTests: XCTestCase {
             ],
         ]
         XCTAssertThrowsError(try decode(OpenAIAdapter(), ["model": "m", "messages": [block]]),
-                             "ein Binaerblock mit text-Feld darf nicht durchrutschen")
+                             "a binary block with a text field must not slip through")
     }
 
     func testTextOnlyBlockArrayIsAccepted() throws {
@@ -99,9 +97,8 @@ final class AdapterRejectionTests: XCTestCase {
 
 final class AdapterEncodeRoundTripTests: XCTestCase {
 
-    // encodeResponse -> decodeResponse muss Inhalt, Modell und Usage tragen.
-    // Geantwortet wird im Dialekt der Frage; der Round-Trip beweist, dass der
-    // ausgehende Rahmen wieder lesbar ist.
+    // Responses go out in the dialect of the request, so an encoded response must
+    // decode back with content, model and usage intact.
     private func roundTrip(_ adapter: ProviderAdapter) throws -> ChatResponse {
         let original = ChatResponse(model: "m-1", content: "Hallo Welt",
                                     usage: TokenUsage(promptTokens: 11, completionTokens: 22))
@@ -126,18 +123,17 @@ final class AdapterEncodeRoundTripTests: XCTestCase {
         XCTAssertEqual(r.usage, TokenUsage(promptTokens: 11, completionTokens: 22))
     }
 
-    // Der ausgehende Stream-Delta muss vom eigenen streamDelta wieder als Text
-    // gelesen werden koennen — sonst zerfaellt der Cache-Wiedergabe-Pfad.
+    // Each adapter's `streamDelta` must read back its own outgoing stream delta,
+    // otherwise cache replay breaks.
     func testStreamDeltaIsReadableBackPerDialect() {
         for adapter in [OpenAIAdapter() as ProviderAdapter, AnthropicAdapter(), OllamaAdapter()] {
             let framed = adapter.encodeStreamDelta("Stueck", model: "m")
-            // Die Rahmung (data:-Praefix bzw. Zeilen) wird vom Parser entfernt;
-            // hier reicht die reine Nutzlast durch streamDelta.
+            // Strip the framing (`data:` prefix, line breaks) that the parser removes.
             let payload = framed
                 .replacingOccurrences(of: "data: ", with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             XCTAssertEqual(adapter.streamDelta(fromEventPayload: payload), "Stueck",
-                           "\(type(of: adapter)) liest den eigenen Delta nicht zurueck")
+                           "\(type(of: adapter)) does not read back its own delta")
         }
     }
 }

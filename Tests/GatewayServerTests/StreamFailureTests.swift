@@ -5,13 +5,12 @@ import XCTest
 import GatewayCore
 @testable import GatewayServer
 
-// MARK: - In-Band-Stream-Fehler werden sichtbar (M1)
+// MARK: - In-band stream errors are surfaced
 //
-// Ein Provider kann auf eine Stream-Anfrage mit HTTP 200 antworten und den
-// Fehler dann als Ereignis schicken ({"error": …}). Vorher wurde das doppelt
-// verschluckt: der Provider-Collector setzte `failure` nie, und
-// ProviderDownstream.stream rief `pendingFailure()` nicht. Ergebnis war eine
-// leere, scheinbar vollstaendige 200-Antwort samt falschem Audit.
+// A provider can answer a stream request with HTTP 200 and then send the
+// error as an event ({"error": …}). Regression: the collector must record it
+// as a pending failure. Otherwise the client gets an empty, seemingly
+// complete 200 response and the audit records a success.
 
 final class ProviderStreamFailureTests: XCTestCase {
 
@@ -36,7 +35,7 @@ final class ProviderStreamFailureTests: XCTestCase {
     }
 
     func testNormalDeltaIsNotMistakenForError() {
-        // Kein Fehlalarm: ein gewoehnlicher Text-Delta hat keinen error-Schluessel.
+        // No false alarm: an ordinary text delta has no error key.
         let collector = ProviderDownstream.collector(for: OpenAIAdapter())
         let deltas = collector.consume(Data("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".utf8))
         XCTAssertEqual(deltas, ["hi"])
@@ -47,9 +46,9 @@ final class ProviderStreamFailureTests: XCTestCase {
         let collector = ProviderDownstream.collector(for: OllamaAdapter())
         _ = collector.consume(Data("{\"error\":\"boom\"}\n".utf8))
         guard case .upstream(let status, let body)? = collector.pendingFailure() else {
-            return XCTFail("erwartet .upstream")
+            return XCTFail("expected .upstream")
         }
-        XCTAssertEqual(status, 0, "In-Band-Fehler: HTTP-Status war 200, hier unbekannt")
+        XCTAssertEqual(status, 0, "in-band error: the HTTP status was 200, unknown here")
         XCTAssertEqual(body, "boom")
     }
 }

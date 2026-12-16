@@ -5,10 +5,10 @@ import XCTest
 import GatewayCore
 @testable import InputFirewall
 
-// MARK: - Die Klammer ueber laengere Vorgaenge
+// MARK: - Masking round trip across long-running operations
 //
-// Geprueft wird vor allem, was NICHT passiert: keine fremde Partition, kein
-// Raten bei fehlender Zuordnung, kein unbegrenztes Wachstum.
+// The tests mainly check what must not happen: no access from a foreign
+// partition, no guessing when the mapping is missing, no unbounded growth.
 
 final class MaskingSessionStoreTests: XCTestCase {
 
@@ -19,7 +19,7 @@ final class MaskingSessionStoreTests: XCTestCase {
         MaskingSessionStore(policy: policy)
     }
 
-    // MARK: Ablegen und Holen
+    // MARK: Park and fetch
 
     func testParkedSessionComesBackAndUnmasks() async {
         let store = store()
@@ -37,7 +37,7 @@ final class MaskingSessionStoreTests: XCTestCase {
     }
 
     func testForeignPartitionCannotFetchTheSession() async {
-        // Die tragende Zusicherung: die correlationID allein oeffnet nichts.
+        // The correlation ID alone grants no access.
         let store = store()
         await store.park(session, correlationID: "c1", partition: "acme|", now: t0)
         let found = await store.session(correlationID: "c1", partition: "fremd-ag|", now: t0)
@@ -48,15 +48,14 @@ final class MaskingSessionStoreTests: XCTestCase {
         let store = store()
         await store.park(.empty, correlationID: "c1", partition: "acme|", now: t0)
         let count = await store.count()
-        XCTAssertEqual(count, 0, "eine leere Zuordnung hat nichts zurueckzuuebersetzen")
+        XCTAssertEqual(count, 0, "an empty mapping has nothing to unmask")
     }
 
-    // MARK: Verlust ist sichtbar
+    // MARK: Loss is visible
 
     func testMissingSessionLeavesPlaceholdersStanding() async {
-        // Was der Aufrufer tun soll, wenn nichts (mehr) da ist: `.empty`
-        // nehmen. Die Antwort geht mit Platzhaltern hinaus — sichtbar falsch
-        // statt still falsch aufgeloest.
+        // A caller without a session falls back to `.empty`: the response leaves
+        // with placeholders, visibly wrong rather than silently misresolved.
         let store = store()
         let missing = await store.session(correlationID: "weg", partition: "acme|", now: t0)
         XCTAssertNil(missing)
@@ -65,7 +64,7 @@ final class MaskingSessionStoreTests: XCTestCase {
         XCTAssertEqual(fallback.unmask("Notiert fuer [Person-1]."), "Notiert fuer [Person-1].")
     }
 
-    // MARK: Zwei Fristen
+    // MARK: Two TTLs
 
     func testSessionExpiresAfterTheShortDeadline() async {
         let store = store(MaskingSessionPolicy(timeToLive: 900))
@@ -80,14 +79,14 @@ final class MaskingSessionStoreTests: XCTestCase {
     }
 
     func testExtendingMovesTheDeadlineToTheLongOne() async {
-        // Der Freigabe-Pfad: der Vorgang wartet auf einen Menschen.
+        // Approval path: the operation waits for a human.
         let store = store(MaskingSessionPolicy(timeToLive: 900, extendedTimeToLive: 4 * 3600))
         await store.park(session, correlationID: "c1", partition: "acme|", now: t0)
 
         let extended = await store.extend(correlationID: "c1", partition: "acme|", now: t0)
         XCTAssertTrue(extended)
 
-        // Weit hinter der kurzen Frist, aber innerhalb der langen.
+        // Well past the short TTL, but within the extended one.
         let found = await store.session(correlationID: "c1", partition: "acme|",
                                         now: t0.addingTimeInterval(3600))
         XCTAssertNotNil(found)
@@ -111,10 +110,10 @@ final class MaskingSessionStoreTests: XCTestCase {
         await store.park(session, correlationID: "c1", partition: "acme|", now: t0)
         let revived = await store.extend(correlationID: "c1", partition: "acme|",
                                          now: t0.addingTimeInterval(120))
-        XCTAssertFalse(revived, "eine abgelaufene Zuordnung darf nicht wiederbelebt werden")
+        XCTAssertFalse(revived, "an expired mapping must not be revived")
     }
 
-    // MARK: Freigeben
+    // MARK: Close
 
     func testCloseRemovesTheSession() async {
         let store = store()
@@ -133,14 +132,14 @@ final class MaskingSessionStoreTests: XCTestCase {
         await store.close(correlationID: "c1", partition: "fremd-ag|")
 
         let stillThere = await store.session(correlationID: "c1", partition: "acme|", now: t0)
-        XCTAssertNotNil(stillThere, "fremde Partition darf auch nicht loeschen")
+        XCTAssertNotNil(stillThere, "a foreign partition must not delete either")
     }
 
-    // MARK: Deckel
+    // MARK: Cap
 
     func testCapEvictsTheSoonestToExpire() async {
         let store = store(MaskingSessionPolicy(timeToLive: 900, maxSessions: 2))
-        // Zeitlich gestaffelt ablegen, damit die Fristen auseinanderliegen.
+        // Staggered park times give the sessions distinct deadlines.
         await store.park(session, correlationID: "alt", partition: "p", now: t0)
         await store.park(session, correlationID: "mittel", partition: "p",
                          now: t0.addingTimeInterval(10))
@@ -164,6 +163,6 @@ final class MaskingSessionStoreTests: XCTestCase {
                          now: t0.addingTimeInterval(120))
 
         let count = await store.count()
-        XCTAssertEqual(count, 1, "der abgelaufene Eintrag darf nicht liegen bleiben")
+        XCTAssertEqual(count, 1, "the expired entry must be swept")
     }
 }

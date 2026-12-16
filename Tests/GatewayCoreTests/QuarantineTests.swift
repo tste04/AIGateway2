@@ -4,12 +4,11 @@
 import XCTest
 @testable import GatewayCore
 
-// MARK: - Auswahl: was ueberhaupt aufbewahrt wird
+// MARK: - Selection: what is kept
 
 final class QuarantinePolicyTests: XCTestCase {
 
     func testDisabledCollectsNothingNotEvenBlocks() {
-        // Default AUS heisst AUS — auch fuer den klaren Verstoss.
         let policy = QuarantinePolicy()
         XCTAssertFalse(policy.enabled)
         XCTAssertFalse(policy.collects(disposition: .block, riskScore: 1.0, blockThreshold: 0.7))
@@ -21,7 +20,7 @@ final class QuarantinePolicyTests: XCTestCase {
     }
 
     func testNearMissesInsideTheBandAreCollected() {
-        // Schwelle 0.7, Fenster 0.15 -> ab 0.55 wird aufbewahrt.
+        // Threshold 0.7, band 0.15: samples are kept from 0.55 up.
         let policy = QuarantinePolicy(enabled: true, nearMissBand: 0.15)
         XCTAssertTrue(policy.collects(disposition: .allow, riskScore: 0.60, blockThreshold: 0.7))
         XCTAssertTrue(policy.collects(disposition: .allowModified, riskScore: 0.55,
@@ -41,13 +40,13 @@ final class QuarantinePolicyTests: XCTestCase {
     }
 
     func testDetailLevelsAreOrdered() {
-        // `masked` ist mehr Exposition als `counts`, `raw` mehr als `masked`.
+        // `masked` exposes more than `counts`, `raw` more than `masked`.
         XCTAssertLessThan(QuarantineDetail.counts, QuarantineDetail.masked)
         XCTAssertLessThan(QuarantineDetail.masked, QuarantineDetail.raw)
     }
 }
 
-// MARK: - Die Frist ist keine Empfehlung
+// MARK: - Retention is enforced
 
 final class MemoryQuarantineSinkTests: XCTestCase {
 
@@ -77,7 +76,7 @@ final class MemoryQuarantineSinkTests: XCTestCase {
         let fresh = await sink.samples(now: t0.addingTimeInterval(30))
         XCTAssertEqual(fresh.count, 1)
         let stale = await sink.samples(now: t0.addingTimeInterval(90))
-        XCTAssertTrue(stale.isEmpty, "abgelaufene Vorfaelle duerfen nicht mehr lesbar sein")
+        XCTAssertTrue(stale.isEmpty, "expired samples must not be readable")
     }
 
     func testCapDropsTheOldest() async {
@@ -90,7 +89,7 @@ final class MemoryQuarantineSinkTests: XCTestCase {
     }
 
     func testSampleSurvivesEncoding() throws {
-        // Eine Senke wird die Vorfaelle serialisieren wollen.
+        // Persistent sinks serialize samples.
         let original = sample("c1", at: t0, detail: .masked, content: "Frau [Person-1]")
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(QuarantineSample.self, from: data)

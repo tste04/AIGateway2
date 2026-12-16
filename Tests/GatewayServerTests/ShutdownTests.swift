@@ -9,17 +9,16 @@ import Darwin
 import Glibc
 #endif
 
-// MARK: - Geordneter Stopp
+// MARK: - Graceful shutdown
 //
-// Die einzigen Tests, die einen echten Socket anfassen. Sie existieren, weil
-// `stop(drainSeconds:)` sonst nur ueber sein Konfigurationsfeld geprueft
-// waere — und der Abschaltpfad ist genau die Sorte Code, die im Betrieb zum
-// ersten Mal laeuft, wenn es darauf ankommt.
+// These tests use real sockets. Without them `stop(drainSeconds:)` would only
+// be covered through its configuration field, and the shutdown path would run
+// for the first time in production.
 
 final class ShutdownTests: XCTestCase {
 
-    /// Startet den Server auf irgendeinem freien Port. Feste Ports kollidieren
-    /// auf geteilten CI-Maschinen; deshalb wird probiert statt behauptet.
+    /// Starts the server on a random free port. Fixed ports collide on shared
+    /// CI machines, so ports are tried until one binds.
     private func startServer(handler: @escaping HTTPServer.Handler) throws -> (HTTPServer, UInt16) {
         var lastError: Error = GatewayServerError.unsupported("no port tried")
         for _ in 0..<20 {
@@ -35,8 +34,8 @@ final class ShutdownTests: XCTestCase {
         throw lastError
     }
 
-    /// Roher TCP-Client — URLSession wuerde die Verbindung selbst verwalten,
-    /// und hier geht es gerade darum, sie halb offen zu halten.
+    /// Raw TCP client: URLSession would manage the connection itself, and
+    /// these tests need to keep it half open.
     private func connect(_ port: UInt16) -> Int32 {
         #if canImport(Darwin)
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -48,7 +47,7 @@ final class ShutdownTests: XCTestCase {
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
         addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        // Voller Modulname: die Testmethode heisst selbst `connect`.
+        // Module-qualified call: this helper is itself named `connect`.
         let connected = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa -> Int32 in
                 #if canImport(Darwin)
@@ -69,7 +68,7 @@ final class ShutdownTests: XCTestCase {
     }
 
     func testStopWaitsForARunningRequestAndReportsClean() throws {
-        // Eine Anfrage, deren Bearbeitung dauert — wie ein Upstream-Aufruf.
+        // A request that takes a while to handle, like an upstream call.
         let (server, port) = try startServer { _, connection in
             try? await Task.sleep(nanoseconds: 300_000_000)
             connection.respond(status: 200, json: ["ok": true])
@@ -78,14 +77,14 @@ final class ShutdownTests: XCTestCase {
         let client = connect(port)
         XCTAssertGreaterThanOrEqual(client, 0)
         send(client, "GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
-        // Der Anfrage Zeit geben, im Handler anzukommen.
+        // Give the request time to reach the handler.
         Thread.sleep(forTimeInterval: 0.1)
 
         let drained = server.stop(drainSeconds: 5)
-        XCTAssertTrue(drained, "die laufende Anfrage muss zu Ende gekommen sein")
+        XCTAssertTrue(drained, "the running request must have finished")
 
-        // Die Antwort ist trotz Stopp vollstaendig angekommen — genau der
-        // Punkt des Austrinkens: der bereits bezahlte Aufruf wird ausgeliefert.
+        // The response arrives in full despite the stop: draining delivers a
+        // call that has already been paid for.
         var buffer = [UInt8](repeating: 0, count: 4096)
         var received = Data()
         while true {
@@ -95,7 +94,7 @@ final class ShutdownTests: XCTestCase {
         }
         close(client)
         let text = String(data: received, encoding: .utf8) ?? ""
-        XCTAssertTrue(text.contains("200"), "Antwort war: \(text)")
+        XCTAssertTrue(text.contains("200"), "response was: \(text)")
     }
 
     func testStopReportsFalseWhenTheDeadlinePasses() throws {
@@ -103,8 +102,8 @@ final class ShutdownTests: XCTestCase {
             connection.respond(status: 200, json: ["ok": true])
         }
 
-        // Eine Verbindung, die nie einen Rumpf sendet: `serve` haengt im Lesen,
-        // die Verbindung zaehlt als aktiv.
+        // A connection that never completes its request: `serve` blocks in
+        // read and the connection counts as active.
         let client = connect(port)
         XCTAssertGreaterThanOrEqual(client, 0)
         send(client, "GET /healthz HTTP/1.1\r\n")
@@ -112,7 +111,7 @@ final class ShutdownTests: XCTestCase {
         XCTAssertEqual(server.activeConnectionCount(), 1)
 
         let drained = server.stop(drainSeconds: 0.3)
-        XCTAssertFalse(drained, "die Frist ist gerissen — das darf nicht als sauber gemeldet werden")
+        XCTAssertFalse(drained, "the drain timeout passed, so the stop must not report clean")
         close(client)
     }
 
@@ -121,7 +120,7 @@ final class ShutdownTests: XCTestCase {
             connection.respond(status: 200, json: ["ok": true])
         }
         _ = server.stop(drainSeconds: 0)
-        // Der Annahme-Socket ist zu; ein neuer Verbindungsversuch scheitert.
+        // The listening socket is closed, so a new connection attempt fails.
         Thread.sleep(forTimeInterval: 0.05)
         XCTAssertEqual(connect(port), -1)
     }

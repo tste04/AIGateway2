@@ -6,14 +6,13 @@ import GatewayCore
 import InputFirewall
 @testable import GatewayServer
 
-// MARK: - Integrationstests des Dienstes
+// MARK: - Service integration tests
 //
-// Fahren den kompletten Pfad Firewall -> Downstream -> De-Maskierung ueber
-// `GatewayService.handle`, mit einem aufzeichnenden `HTTPResponder` statt
-// eines Sockets und einem Fake-`Downstream` statt eines Providers. Genau die
-// Schicht, in der die Streaming-Fehler sassen — und die vorher ungetestet war.
+// Drive the full path firewall -> downstream -> unmasking through
+// `GatewayService.handle`, with a recording `HTTPResponder` in place of a
+// socket and a fake `Downstream` in place of a provider.
 
-/// Threadsicherer Behaelter fuer Werte, die Rueckrufe einsammeln.
+/// Thread-safe box for values collected by callbacks.
 private final class Locked<T>: @unchecked Sendable {
     private var value: T
     private let lock = NSLock()
@@ -25,7 +24,7 @@ private final class Locked<T>: @unchecked Sendable {
     }
 }
 
-/// Faengt auf, was der Service an den Client schreiben wuerde.
+/// Records what the service would write to the client.
 private final class RecordingResponder: HTTPResponder, @unchecked Sendable {
     private let lock = NSLock()
     private(set) var status: Int?
@@ -64,7 +63,7 @@ private final class RecordingResponder: HTTPResponder, @unchecked Sendable {
     var joinedChunks: String { chunks.joined() }
 }
 
-/// Downstream-Attrappe: die Tests bestimmen, was "der Provider" tut.
+/// Fake downstream: each test decides what the provider does.
 private struct FakeDownstream: Downstream {
     var onSend: @Sendable (GatewayHandoff) async throws -> ChatResponse = { _ in
         ChatResponse(model: "fake", content: "")
@@ -90,7 +89,7 @@ final class GatewayServiceTests: XCTestCase {
                              onAudit: (@Sendable (AuditEvent) -> Void)? = nil,
                              onCompletion: (@Sendable (CompletionEvent) -> Void)? = nil)
     -> GatewayService {
-        // Grosszuegiges Budget: kalter Regex-Start auf CI darf nicht blocken.
+        // Generous budget: a cold regex start on CI must not cause a block.
         var policy = GatewayPolicy.standard
         policy.stageBudgetMilliseconds = 10_000
         let pipeline = GatewayPipeline(
@@ -114,14 +113,14 @@ final class GatewayServiceTests: XCTestCase {
          "messages": [["role": "user", "content": content]]]
     }
 
-    // MARK: Die Klammer schliesst: maskiert hin, Klardaten zurueck
+    // MARK: Masking round trip
 
     func testDownstreamSeesMaskedTextAndClientSeesCleartext() async {
         let seenByDownstream = Locked<String>("")
         let fake = FakeDownstream(onSend: { handoff in
             seenByDownstream.set(handoff.request.scannableText)
-            // "Der Provider" antwortet mit dem Platzhalter — wie ein Modell,
-            // das den maskierten Namen weiterverwendet.
+            // The provider answers with the placeholder, as a model that
+            // reuses the masked name would.
             return ChatResponse(model: "fake-m", content: "Ich habe [Person-1] notiert.",
                                 usage: TokenUsage(promptTokens: 1, completionTokens: 2))
         })
@@ -133,14 +132,13 @@ final class GatewayServiceTests: XCTestCase {
             post("/v1/chat/completions", chatBody("Bitte an Frau Anna Schmidt senden.")),
             responder)
 
-        // Hinweg: der Downstream sieht NUR den Platzhalter.
+        // Request path: the downstream sees only the placeholder.
         XCTAssertFalse(seenByDownstream.get().contains("Anna Schmidt"))
         XCTAssertTrue(seenByDownstream.get().contains("[Person-1]"))
-        // Rueckweg: der Client sieht NUR Klardaten.
+        // Response path: the client sees only the original values.
         XCTAssertEqual(responder.status, 200)
         XCTAssertTrue(responder.bodyText.contains("Anna Schmidt"))
         XCTAssertFalse(responder.bodyText.contains("[Person-1]"))
-        // Abschluss-Ereignis traegt die Kostenfakten.
         XCTAssertEqual(events.get().count, 1)
         XCTAssertEqual(events.get().first?.usage, TokenUsage(promptTokens: 1, completionTokens: 2))
         XCTAssertEqual(events.get().first?.status, 200)
@@ -149,7 +147,7 @@ final class GatewayServiceTests: XCTestCase {
 
     func testStreamedResponseIsUnmaskedAcrossChunkBoundary() async {
         let fake = FakeDownstream(onStream: { _, onDelta in
-            // Der Platzhalter zerfaellt ueber die Chunk-Grenze — der harte Fall.
+            // The placeholder is split across the chunk boundary.
             onDelta("Ich habe [Pers")
             onDelta("on-1] notiert.")
             return TokenUsage(promptTokens: 3, completionTokens: 5)
@@ -166,13 +164,13 @@ final class GatewayServiceTests: XCTestCase {
         XCTAssertEqual(responder.streamContentType, "text/event-stream")
         XCTAssertTrue(responder.joinedChunks.contains("Anna Schmidt"))
         XCTAssertFalse(responder.joinedChunks.contains("[Person-1]"))
-        XCTAssertTrue(responder.joinedChunks.contains("[DONE]"), "regulaerer Abschluss")
+        XCTAssertTrue(responder.joinedChunks.contains("[DONE]"), "regular termination")
         XCTAssertTrue(responder.streamEnded)
         XCTAssertEqual(events.get().first?.usage, TokenUsage(promptTokens: 3, completionTokens: 5))
         XCTAssertEqual(events.get().first?.streamed, true)
     }
 
-    // MARK: Fehlerpfade
+    // MARK: Failure paths
 
     func testMidStreamFailureIsSignalledInStream() async {
         let fake = FakeDownstream(onStream: { _, onDelta in
@@ -186,12 +184,12 @@ final class GatewayServiceTests: XCTestCase {
         await service.handle(post("/v1/chat/completions", chatBody("hi", stream: true)),
                              responder)
 
-        // Kein stummer Abbruch: das letzte Ereignis ist ein Fehler im Dialekt
-        // des Clients, und es folgt bewusst KEIN [DONE].
+        // No silent truncation: the last event is an error in the client's
+        // dialect, and no [DONE] follows it.
         XCTAssertTrue(responder.streamEnded)
         XCTAssertTrue(responder.chunks.last?.contains("upstream_error") ?? false)
         XCTAssertFalse(responder.joinedChunks.contains("[DONE]"))
-        // respond() wurde nach beginStream nicht mehr versucht.
+        // respond() is not attempted after beginStream.
         XCTAssertNil(responder.status)
         XCTAssertEqual(events.get().first?.status, 502)
         XCTAssertNil(events.get().first?.usage)
@@ -208,7 +206,7 @@ final class GatewayServiceTests: XCTestCase {
 
         XCTAssertEqual(responder.status, 502)
         XCTAssertNotNil(responder.bodyJSON["correlation_id"])
-        // Der Upstream-Fehlerkoerper gehoert nicht ungefragt zum Client.
+        // Without `debugErrorDetails` the upstream error body stays out of the response.
         XCTAssertNil(responder.bodyJSON["detail"])
         XCTAssertFalse(responder.bodyText.contains("secret upstream body"))
     }
@@ -225,8 +223,8 @@ final class GatewayServiceTests: XCTestCase {
         await service.handle(post("/v1/chat/completions", body), responder)
 
         XCTAssertEqual(responder.status, 403)
-        XCTAssertNotNil(responder.bodyJSON["correlation_id"], "Korrelation zum Audit-Log")
-        XCTAssertNil(responder.bodyJSON["rules"], "Regel-IDs sind ein Tuning-Orakel")
+        XCTAssertNotNil(responder.bodyJSON["correlation_id"], "correlates with the audit log")
+        XCTAssertNil(responder.bodyJSON["rules"], "rule IDs would be a tuning oracle")
     }
 
     func testBlockedRequestShowsRuleIDsWithDebugFlag() async {
@@ -243,7 +241,7 @@ final class GatewayServiceTests: XCTestCase {
         XCTAssertTrue(responder.bodyText.contains("INJ-001"))
     }
 
-    // MARK: Abweisen statt still veraendern
+    // MARK: Reject rather than silently alter
 
     func testToolRequestsAreRejectedNotStripped() async {
         let touched = Locked<Bool>(false)
@@ -260,10 +258,10 @@ final class GatewayServiceTests: XCTestCase {
 
         XCTAssertEqual(responder.status, 400)
         XCTAssertTrue(responder.bodyText.contains("tools"))
-        XCTAssertFalse(touched.get(), "die Anfrage darf den Downstream nie erreichen")
+        XCTAssertFalse(touched.get(), "the request must never reach the downstream")
     }
 
-    // MARK: Routen
+    // MARK: Routes
 
     func testHealthzAndUnknownRoute() async {
         let service = makeService(downstream: FakeDownstream())
@@ -278,7 +276,7 @@ final class GatewayServiceTests: XCTestCase {
         XCTAssertEqual(missing.status, 404)
     }
 
-    // MARK: Korrelations-Header
+    // MARK: Correlation header
 
     func testResponseHeaderCarriesTheAuditCorrelationID() async {
         let audits = Locked<[AuditEvent]>([])
@@ -289,7 +287,7 @@ final class GatewayServiceTests: XCTestCase {
 
         XCTAssertEqual(responder.status, 200)
         XCTAssertEqual(responder.headers["X-Correlation-ID"], audits.get().first?.correlationID,
-                       "Header und Audit-Eintrag muessen dieselbe ID tragen")
+                       "header and audit entry must carry the same ID")
     }
 
     func testFailureHeaderMatchesTheBodyCorrelationID() async {
@@ -318,15 +316,14 @@ final class GatewayServiceTests: XCTestCase {
         await service.handle(post("/v1/chat/completions", chatBody("hi", stream: true)),
                              responder)
 
-        // Ein Strom hat genau einen Header-Block, und ein Fehler mitten im
-        // Strom ist kein Status mehr — der Header ist dort der einzige Weg,
-        // einen Client-Report dem Audit-Log zuzuordnen.
+        // A failure after the stream has started cannot set a status, so the
+        // header is the only way to match a client report to the audit log.
         XCTAssertNotNil(responder.streamHeaders["X-Correlation-ID"])
     }
 
     func testEvenPreFirewallRefusalsCarryTheHeader() async {
-        // 404 faellt VOR der Firewall — eine Entscheidung der Pipeline gibt es
-        // nicht, einen zuordenbaren Report soll es trotzdem geben.
+        // The 404 is answered before the firewall, so there is no pipeline
+        // decision, but a client report must still be traceable.
         let service = makeService(downstream: FakeDownstream())
         let missing = RecordingResponder()
         await service.handle(HTTPRequest(method: "POST", path: "/nope",
@@ -336,7 +333,7 @@ final class GatewayServiceTests: XCTestCase {
     }
 }
 
-// MARK: - Identitaet und Cache im Zusammenspiel
+// MARK: - Identity and cache together
 
 final class ServiceIdentityAndCacheTests: XCTestCase {
 
@@ -369,11 +366,10 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
         ["model": "m", "stream": stream, "messages": [["role": "user", "content": content]]]
     }
 
-    // MARK: Identitaet
+    // MARK: Identity
 
     func testIdentityHeadersAreIgnoredWithoutAResolver() async {
-        // Der Kern der Vorbedingung: ein Aufrufer kann seine Partition nicht
-        // waehlen, solange kein Resolver konfiguriert ist.
+        // A caller cannot choose its partition while no resolver is configured.
         let seen = Locked<CompletionEvent?>(nil)
         let service = makeService(
             downstream: FakeDownstream(onSend: { _ in ChatResponse(model: "m", content: "ok") }),
@@ -387,14 +383,14 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
 
         let event = seen.get()
         XCTAssertEqual(event?.subject, Principal.anonymous.subject)
-        XCTAssertNil(event?.tenant, "ein behaupteter Mandant darf nicht uebernommen werden")
+        XCTAssertNil(event?.tenant, "a claimed tenant must not be adopted")
     }
 
     func testClaimWithoutCredentialIsRejectedWith401() async {
         let resolver = SharedSecretPrincipalResolver(secret: "s3cret")!
         let service = makeService(
             downstream: FakeDownstream(onSend: { _ in
-                XCTFail("abgewiesene Anfrage darf den Provider nicht erreichen")
+                XCTFail("a rejected request must not reach the provider")
                 return ChatResponse(model: "m", content: "")
             }),
             principals: resolver)
@@ -436,7 +432,7 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
         let second = RecordingResponder()
         await service.handle(post(chat("Was ist ein Gateway?")), second)
 
-        XCTAssertEqual(calls.get(), 1, "der zweite Aufruf muss aus dem Cache kommen")
+        XCTAssertEqual(calls.get(), 1, "the second call must be served from the cache")
         XCTAssertTrue(second.bodyText.contains("die Antwort"))
     }
 
@@ -458,8 +454,8 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
     }
 
     func testCachedAnswerIsUnmaskedForTheSecondCaller() async {
-        // Die tragende Eigenschaft: abgelegt wird der MASKIERTE Stand. Der
-        // zweite Aufrufer loest ihn mit seiner eigenen Session auf.
+        // The cache stores the masked answer. The second caller unmasks it
+        // with its own session.
         let calls = Locked<Int>(0)
         let fake = FakeDownstream(onSend: { _ in
             calls.set(calls.get() + 1)
@@ -476,7 +472,7 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
         XCTAssertEqual(calls.get(), 1)
         XCTAssertTrue(first.bodyText.contains("Anna Schmidt"))
         XCTAssertTrue(second.bodyText.contains("Anna Schmidt"),
-                      "der Treffer muss de-maskiert beim Client ankommen")
+                      "the hit must reach the client unmasked")
         XCTAssertFalse(second.bodyText.contains("[Person-1]"))
     }
 
@@ -497,13 +493,11 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
 
         XCTAssertEqual(calls.get(), 1)
         XCTAssertTrue(second.joinedChunks.contains("Hallo Welt"))
-        XCTAssertTrue(second.joinedChunks.contains("[DONE]"), "Abschluss muss gesendet werden")
+        XCTAssertTrue(second.joinedChunks.contains("[DONE]"), "the terminator must be sent")
         XCTAssertTrue(second.streamEnded)
     }
 
     func testDifferentTenantsDoNotShareCachedAnswers() async {
-        // Ende zu Ende: derselbe Prompt, andere Berechtigung -> Provider wird
-        // erneut gefragt.
         let resolver = SharedSecretPrincipalResolver(secret: "s3cret")!
         let calls = Locked<Int>(0)
         let fake = FakeDownstream(onSend: { _ in
@@ -520,7 +514,7 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
             "x-gateway-auth": "s3cret", "x-gateway-tenant": "fremd-ag",
         ]), RecordingResponder())
 
-        XCTAssertEqual(calls.get(), 2, "der Cache darf die Mandantengrenze nicht ueberschreiten")
+        XCTAssertEqual(calls.get(), 2, "the cache must not cross the tenant boundary")
     }
 
     func testUncacheableRequestsAlwaysReachTheProvider() async {
@@ -531,14 +525,14 @@ final class ServiceIdentityAndCacheTests: XCTestCase {
         })
         let service = makeService(downstream: fake, cache: SemanticCache())
 
-        // Zeitbezug -> nicht cachebar.
+        // A time reference ("heute") makes the request uncacheable.
         await service.handle(post(chat("Was ist heute wichtig?")), RecordingResponder())
         await service.handle(post(chat("Was ist heute wichtig?")), RecordingResponder())
         XCTAssertEqual(calls.get(), 2)
     }
 }
 
-// MARK: - Geparkte Rueckuebersetzung
+// MARK: - Parked sessions
 
 final class ParkedSessionTests: XCTestCase {
 
@@ -564,7 +558,6 @@ final class ParkedSessionTests: XCTestCase {
 
         let outcome = await pipeline.process(request(), principal: principal)
 
-        // Genau der Punkt: die Zuordnung ist nach dem Aufruf noch erreichbar.
         let parked = await pipeline.session(correlationID: outcome.decision.correlationID,
                                             partition: principal.cachePartition)
         XCTAssertEqual(parked?.unmask("[Person-1]"), "Anna Schmidt")
@@ -586,8 +579,8 @@ final class ParkedSessionTests: XCTestCase {
         let pipeline = makePipeline(sessions: nil)
         let outcome = await pipeline.process(request(), principal: .anonymous)
 
-        // Der Proxy-Betrieb braucht keinen Speicher: die Session steht im
-        // Ergebnis, das Nachschlagen liefert schlicht nichts.
+        // Proxy mode needs no store: the session is part of the outcome and
+        // the lookup returns nil.
         XCTAssertEqual(outcome.session.unmask("[Person-1]"), "Anna Schmidt")
         let parked = await pipeline.session(correlationID: outcome.decision.correlationID,
                                             partition: Principal.anonymous.cachePartition)
@@ -595,8 +588,8 @@ final class ParkedSessionTests: XCTestCase {
     }
 
     func testServiceReleasesTheSessionOnceTheAnswerIsOut() async {
-        // Im Proxy-Betrieb schliesst die Klammer sofort — die Frist ist der
-        // Notnagel, nicht der Plan.
+        // In proxy mode the masking round trip closes right away. The TTL is
+        // only the fallback.
         let store = MaskingSessionStore()
         let service = GatewayService(
             configuration: GatewayConfiguration(),
@@ -615,11 +608,11 @@ final class ParkedSessionTests: XCTestCase {
 
         XCTAssertTrue(responder.bodyText.contains("Anna Schmidt"))
         let remaining = await store.count()
-        XCTAssertEqual(remaining, 0, "nach der Antwort darf nichts liegen bleiben")
+        XCTAssertEqual(remaining, 0, "nothing may stay parked after the answer")
     }
 }
 
-// MARK: - Rate-Guard im Anfragepfad
+// MARK: - Rate guard in the request path
 
 final class ServiceRateLimitTests: XCTestCase {
 
@@ -652,8 +645,7 @@ final class ServiceRateLimitTests: XCTestCase {
     }
 
     func testExhaustedBudgetAnswers429WithRetryAfter() async {
-        // 429, nicht 403: die Anfrage war nicht verboten, nur zu frueh. Auf
-        // 403 hoert ein vernuenftiger Client auf, auf 429 wartet er.
+        // 429 rather than 403: clients retry after a 429 and give up on a 403.
         let service = makeService(RateGuard(policy: RateLimitPolicy(
             enabled: true, requestsPerInterval: 1, interval: 60, burst: 1)))
 
@@ -669,7 +661,7 @@ final class ServiceRateLimitTests: XCTestCase {
     }
 
     func testTheRefusalReachesTheAudit() async {
-        // Eine Drosselung, die im Log fehlt, ist als Angriffsspur unsichtbar.
+        // A throttled request missing from the audit log would hide an attack trace.
         let events = Locked<[AuditEvent]>([])
         let service = makeService(
             RateGuard(policy: RateLimitPolicy(enabled: true, requestsPerInterval: 0, burst: 1)),
@@ -681,14 +673,13 @@ final class ServiceRateLimitTests: XCTestCase {
         let refusal = events.get().last
         XCTAssertEqual(refusal?.disposition, .block)
         XCTAssertEqual(refusal?.ruleIDs, ["GW-004"])
-        XCTAssertEqual(refusal?.contentBytes, 0, "der Audit-Eintrag traegt keinen Payload")
+        XCTAssertEqual(refusal?.contentBytes, 0, "the audit entry carries no payload")
     }
 
     func testTheGuardRunsBeforeTheFirewall() async {
-        // Die Arbeit IST die Kosten: eine gedrosselte Anfrage darf die Stufen
-        // gar nicht erst beschaeftigen. Nachgewiesen ohne Uhr — die zweite
-        // Anfrage traegt einen sicheren Injection-Treffer, und der taucht im
-        // Audit NICHT auf: die Firewall hat sie nie gesehen.
+        // A throttled request must not cost any scanning. Shown without a
+        // clock: the second request carries a certain injection hit, and the
+        // audit does not list it because the firewall never saw the request.
         let events = Locked<[AuditEvent]>([])
         let service = makeService(
             RateGuard(policy: RateLimitPolicy(enabled: true, requestsPerInterval: 0, burst: 1)),
@@ -706,13 +697,13 @@ final class ServiceRateLimitTests: XCTestCase {
         let responder = RecordingResponder()
         await service.handle(attack, responder)
 
-        XCTAssertEqual(responder.status, 429, "abgewiesen wegen Rate, nicht wegen Inhalt")
+        XCTAssertEqual(responder.status, 429, "rejected for rate, not for content")
         XCTAssertEqual(events.get().last?.ruleIDs, ["GW-004"],
-                       "kein Injection-Befund — die Stufen sind gar nicht gelaufen")
+                       "no injection finding: the stages never ran")
     }
 }
 
-// MARK: - Fehler-Ereignisse je Dialekt
+// MARK: - Error events per dialect
 
 final class StreamErrorEncodingTests: XCTestCase {
 
