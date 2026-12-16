@@ -7,18 +7,18 @@ import GatewayCore
 // MARK: - Secret formats, single source
 //
 // The injection stage scores a secret (audit entry, risk contribution) and the
-// DLP stage redacts it. Both read their patterns from here so they cannot drift
-// apart.
+// secret-redaction stage removes it. Both read their patterns from here so
+// they cannot drift apart.
 //
 // Redaction is needed because a single secret in a user message scores below
 // the block threshold: it would otherwise reach the provider verbatim and,
-// through the cache key derived from the masked text, the cache index.
+// through the cache key derived from the forwarded text, the cache index.
 
 /// A credential format with its two rule IDs.
 public struct SecretPattern: Sendable {
     /// ID of the injection rule (detection and scoring). Stable.
     public let injectionID: RuleID
-    /// ID of the DLP rule (redaction). Stable.
+    /// ID of the redaction rule. Stable.
     public let dlpID: RuleID
     public let label: String
     public let pattern: String
@@ -90,9 +90,9 @@ public let defaultSecretPatterns: [SecretPattern] = [
                   caseSensitive: false, severity: .medium, weight: 0.35),
 ]
 
-/// Secret rules for the DLP stage: `redact`, one-way, replacing the match with
-/// `[SECRET]`. A secret must not leave the gateway, not even as a placeholder
-/// that would be restored on the response path.
+/// The redaction rules for the credential formats: one-way, replacing the
+/// match with `[SECRET]`. A secret must not leave the gateway, not even as a
+/// placeholder that would be restored on the response path.
 public let defaultSecretDLPRules: [DLPRule] = defaultSecretPatterns.compactMap {
     DLPRule(id: $0.dlpID, action: .redact, severity: $0.severity,
             message: "secret: \($0.label)", pattern: $0.pattern,

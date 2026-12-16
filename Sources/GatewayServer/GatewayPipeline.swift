@@ -11,7 +11,8 @@ import InputFirewall
 // Stage order (see docs/architecture.md). Identity and the rate guard run
 // earlier, in `GatewayService`:
 //
-//   size guard -> malware -> injection -> PII masking -> DLP -> semantic cache
+//   size guard -> malware -> injection -> secrets -> PII masking -> DLP
+//     -> semantic cache
 //
 // Each stage works on the output of the previous one, and the output of the
 // last stage is what gets forwarded.
@@ -51,6 +52,9 @@ public actor GatewayPipeline {
     }
 
     private let injection: InjectionScanner
+    /// Runs before PII masking. A credential that the PII stage has partly
+    /// replaced no longer matches its pattern.
+    private let secrets: DLPScanner?
     private let pii: PIIGate?
     /// Runs before the injection stage, so an attachment is checked before
     /// anything parses it.
@@ -74,6 +78,7 @@ public actor GatewayPipeline {
     private var embedderInFlight = false
 
     public init(injection: InjectionScanner = InjectionScanner(),
+                secrets: DLPScanner? = nil,
                 pii: PIIGate? = nil,
                 malware: PayloadScanner? = nil,
                 dlp: DLPScanner? = nil,
@@ -83,6 +88,7 @@ public actor GatewayPipeline {
                 sessions: MaskingSessionStore? = nil,
                 quarantine: Quarantine? = nil) {
         self.injection = injection
+        self.secrets = secrets
         self.pii = pii
         self.malware = malware
         self.dlp = dlp
@@ -188,9 +194,21 @@ public actor GatewayPipeline {
             findings: &findings, risk: worstRisk, content: request.scannableText,
             timings: timings, bytes: payloadBytes) { return stop }
 
+        var forwarded = sanitized
+
+        // Secret redaction, before PII masking: both stages rewrite text, and
+        // a credential the PII stage has partly replaced would pass unredacted.
+        if let secrets {
+            worstRisk = max(worstRisk, redact(&forwarded, with: secrets, findings: &findings,
+                                              wasModified: &wasModified, timings: &timings))
+            if let stop = await verdictAfterStage(
+                correlationID: correlationID, principal: principal, model: request.model,
+                findings: &findings, risk: worstRisk, content: request.scannableText,
+                timings: timings, bytes: payloadBytes) { return stop }
+        }
+
         // PII masking, before the cache key is built: no original values in the
         // cache index, and masked requests collide more often (higher hit rate).
-        var forwarded = sanitized
         var mapping: [String: String] = [:]
         if let pii {
             let piiStart = DispatchTime.now().uptimeNanoseconds
@@ -202,7 +220,7 @@ public actor GatewayPipeline {
             // would expose the mapping to the provider.
             var masked: [ChatMessage] = []
             var piiRisk = 0.0
-            for message in sanitized.messages {
+            for message in forwarded.messages {
                 let outcome = await pii.mask(message.content)
                 findings += outcome.scan.findings
                 piiRisk = max(piiRisk, policy.disposition(for: outcome.scan).1)
@@ -226,20 +244,8 @@ public actor GatewayPipeline {
         // DLP stage, after masking: its redaction is one-way and must not remove
         // text the masking round trip still has to restore.
         if let dlp {
-            let dlpStart = DispatchTime.now().uptimeNanoseconds
-            var cleaned: [ChatMessage] = []
-            var dlpRisk = 0.0
-            for message in forwarded.messages {
-                let result = dlp.scan(message.content, trust: Self.trust(for: message.role))
-                findings += result.findings
-                dlpRisk = max(dlpRisk, policy.disposition(for: result).1)
-                wasModified = wasModified || result.wasModified
-                cleaned.append(ChatMessage(role: message.role, content: result.content))
-            }
-            forwarded.messages = cleaned
-            worstRisk = max(worstRisk, dlpRisk)
-            timings.append(budgetTiming(dlp.stageName, since: dlpStart))
-
+            worstRisk = max(worstRisk, redact(&forwarded, with: dlp, findings: &findings,
+                                              wasModified: &wasModified, timings: &timings))
             if let stop = await verdictAfterStage(
                 correlationID: correlationID, principal: principal, model: request.model,
                 findings: &findings, risk: worstRisk, content: request.scannableText,
@@ -392,6 +398,26 @@ public actor GatewayPipeline {
 
     // MARK: - Helpers
 
+    /// Runs a redaction scanner over every message, carries its output forward
+    /// and records the stage timing. Returns the highest risk it reported.
+    private func redact(_ request: inout ChatRequest, with scanner: DLPScanner,
+                        findings: inout [Finding], wasModified: inout Bool,
+                        timings: inout [StageTiming]) -> Double {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var cleaned: [ChatMessage] = []
+        var risk = 0.0
+        for message in request.messages {
+            let result = scanner.scan(message.content, trust: Self.trust(for: message.role))
+            findings += result.findings
+            risk = max(risk, policy.disposition(for: result).1)
+            wasModified = wasModified || result.wasModified
+            cleaned.append(ChatMessage(role: message.role, content: result.content))
+        }
+        request.messages = cleaned
+        timings.append(budgetTiming(scanner.stageName, since: start))
+        return risk
+    }
+
     /// Applies the block threshold and the stage budget after a stage.
     /// Returns the block outcome if processing stops here, otherwise `nil`.
     private func verdictAfterStage(correlationID: String, principal: Principal,
@@ -450,9 +476,11 @@ public actor GatewayPipeline {
             content = rawContent
         case .masked:
             // Without a PII stage nothing can be masked: downgrade to `.counts`
-            // rather than store raw content.
+            // rather than store raw content. Credentials are redacted first,
+            // as on the request path.
             if let pii {
-                content = await pii.mask(rawContent).maskedContent
+                let text = secrets?.scan(rawContent, trust: .neutral).content ?? rawContent
+                content = await pii.mask(text).maskedContent
             } else {
                 detail = .counts
                 content = nil

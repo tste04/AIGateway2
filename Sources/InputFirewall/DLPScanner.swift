@@ -74,14 +74,17 @@ public struct DLPRule: @unchecked Sendable {
 
 public struct DLPScanner: ContentScanner {
 
-    public let stageName = "dlp"
+    public let stageName: String
 
     private let rules: [DLPRule]
 
-    /// - Parameter rules: Defaults to the built-in catalog, which is small on
-    ///   purpose: real DLP rules are organization-specific configuration.
-    public init(rules: [DLPRule] = DLPScanner.defaultRules) {
+    /// - Parameters:
+    ///   - rules: Defaults to the built-in catalog, which is small on purpose:
+    ///     real DLP rules are organization-specific configuration.
+    ///   - stageName: Name under which the scanner appears in stage timings.
+    public init(rules: [DLPRule] = DLPScanner.defaultRules, stageName: String = "dlp") {
         self.rules = rules
+        self.stageName = stageName
     }
 
     public func scan(_ content: String, trust: SourceTrust) -> ScanResult {
@@ -128,7 +131,7 @@ public struct DLPScanner: ContentScanner {
 
     // MARK: - Catalog
 
-    /// The built-in catalog.
+    /// Classification markers and internal addresses.
     ///
     /// Classification markers (DLP-001/002) default to `allow`: the marker is
     /// not the secret, the document is. Redacting it would remove the one word
@@ -137,7 +140,7 @@ public struct DLPScanner: ContentScanner {
     ///
     /// Internal addresses (DLP-003) are redacted because the match itself is the
     /// leak: a hostname reveals internal topology.
-    public static let defaultRules: [DLPRule] = [
+    public static let policyRules: [DLPRule] = [
         DLPRule(id: "DLP-001", action: .allow, severity: .high,
                 message: "classification marker (de)",
                 pattern: #"\b(streng\s+geheim|vertraulich|nur\s+f(ue|ü)r\s+den\s+internen\s+gebrauch|"#
@@ -150,9 +153,16 @@ public struct DLPScanner: ContentScanner {
                 message: "internal URL or host",
                 pattern: #"\bhttps?://[A-Za-z0-9.-]*\.(intern|internal|local|lan|corp)\b[^\s]*"#,
                 replacement: "[INTERNAL-URL]"),
-    ].compactMap { $0 } + defaultSecretDLPRules
-    // Secret formats (DLP-010 and up) are redacted, not only reported: a single
-    // secret scores below the block threshold in the injection stage (SEC-0xx).
-    // DLP runs after masking and before the cache key is computed, so the secret
-    // reaches neither the provider nor the cache index.
+    ].compactMap { $0 }
+
+    /// The complete built-in catalog: `policyRules` plus the credential
+    /// formats (DLP-010 and up).
+    public static let defaultRules: [DLPRule] = policyRules + defaultSecretDLPRules
+
+    /// The scanner of the secret-redaction stage: credential formats only.
+    ///
+    /// The pipeline runs it before PII masking. Both stages rewrite text, and
+    /// a credential that the PII stage has partly replaced no longer matches
+    /// its pattern.
+    public static let secrets = DLPScanner(rules: defaultSecretDLPRules, stageName: "secrets")
 }
