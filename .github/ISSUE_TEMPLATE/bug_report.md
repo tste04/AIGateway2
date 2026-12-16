@@ -6,10 +6,10 @@ labels: bug
 assignees: ''
 ---
 
-**Before you file:** a *constructive* bypass of a detection stage (encoding
-trick, normalization gap) or leaking payload is a security finding — please
-report it privately via [SECURITY.md](../../blob/main/SECURITY.md), not here.
-A phrasing the rule set simply does not know yet belongs here and is welcome.
+A bypass of a detection stage by construction (encoding trick, normalization
+gap) or a payload leak is a security finding. Please report it privately as
+described in [SECURITY.md](../../blob/main/SECURITY.md). A phrasing the rule
+set does not know yet belongs here.
 
 ## What happened
 
@@ -17,18 +17,18 @@ A phrasing the rule set simply does not know yet belongs here and is welcome.
 
 ## What you expected
 
-<!-- Which documented behaviour (README, docs/DECISIONS.md) did you expect? -->
+<!-- Which documented behavior did you expect? -->
 
 ## Reproduction
 
-<!-- Ideally a request body plus the relevant configuration.
-     A failing XCTest is the gold standard. -->
+<!-- A request body plus the relevant configuration. A failing XCTest is ideal. -->
 
 ```
 ```
 
 ## Environment
 
-- Platform: <!-- macOS / Linux, Swift version -->
-- Component: <!-- scanner / pipeline / HTTP server / daemon -->
-- Configuration: <!-- relevant parts of the config file, WITHOUT secrets -->
+- Version or commit:
+- Platform: <!-- macOS or Linux, Swift version, Docker image if used -->
+- Component: <!-- scanner, pipeline, HTTP server, daemon -->
+- Configuration: <!-- relevant settings, without credentials -->

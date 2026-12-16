@@ -1,101 +1,85 @@
-# Contributing to AIGateway
+# Contributing
 
-Thank you for considering a contribution — issues, ideas and pull requests are welcome.
+Issues, ideas and pull requests are welcome.
 
-## Licensing of contributions
+## License of contributions
 
-AIGateway is licensed under the [Apache License 2.0](LICENSE). By submitting a
-contribution you agree that it is provided under the same license as the project
-(inbound = outbound, per section 5 of the license). You keep your copyright;
-there is no CLA to sign.
+AI Gateway is licensed under the [Apache License 2.0](LICENSE). By submitting a
+contribution you agree that it is provided under the same license (section 5
+of the license). You keep your copyright. There is no CLA.
 
-## Practical notes
+## Development
 
-- Build: `swift build` (Swift 5.7+, macOS 12+ / Linux). Release: `swift build -c release`.
-- Tests: `swift test` — everything runs in-process, no network and no credentials
-  required; they must stay that way. Narrow the run with
-  `swift test --filter InputFirewallTests` (target), `--filter PIIRoundTripTests`
-  (class) or
-  `--filter InputFirewallTests.PIIRoundTripTests/testMaskThenUnmaskRestoresOriginal`
-  (single test).
-- CI builds and tests every push and pull request on Ubuntu and macOS
-  (`.github/workflows/ci.yml`). Both platforms run, because the code branches on
-  `canImport(Darwin)` for the socket write path and for `FoundationNetworking`;
-  one run leaves the other branch unchecked. A red run blocks a merge — the
-  suite is fast and needs no network, so there is no reason to tolerate one.
-- There is no linter. The executable target is `aigatewayd` (`--config <path>`,
-  template in `docs/aigatewayd.example.json`); as a library, `GatewayService` is
-  started by a host program (example in the README).
-- Tests must stay deterministic. Beware of reading anything Swift does not
-  promise to order: `Dictionary.first(where:)` reseeds per process and once made
-  a passing test into a coin flip that only CI caught.
-- The design rationale lives in [`docs/DECISIONS.md`](docs/DECISIONS.md). It is
-  binding, not descriptive: changing a decision recorded there means amending that
-  file with a reason and a date, in the same PR.
+Requirements: Swift 5.10 or later on macOS 12+ or Linux.
 
-## Hard invariants
+```bash
+swift build          # debug build
+swift test           # all tests
+Scripts/lint.sh      # license headers, whitespace, example files
+```
 
-PRs violating these will be declined regardless of usefulness.
+- Tests run in-process without network access or credentials, and they must
+  stay that way. Narrow a run with `swift test --filter InputFirewallTests`
+  (target) or `--filter InputFirewallTests.PIIRoundTripTests/testName`.
+- Tests must be deterministic. Do not depend on an order that Swift does not
+  guarantee, such as iteration over a `Dictionary` or `Set`.
+- CI builds and tests on Linux and macOS for every push and pull request. Both
+  platforms matter because the code branches on `canImport(Darwin)` for the
+  socket write path and on `FoundationNetworking`.
+- The executable is `aigatewayd`. Configuration is described in the
+  [README](README.md#configuration) and in
+  [docs/configuration.md](docs/configuration.md).
 
-- **`Foundation` is the only dependency.** Adding a package dependency breaks the
-  design, not just a guideline.
-- **Audit events never carry payload.** Rule IDs, categories, sizes, times — never
-  the prompt, never match excerpts, not even temporarily for debugging.
-  `AuditEvent(decision:principal:)` is the only intended path and drops the payload
-  on purpose.
-- **Rule IDs are stable.** `INJ-001`, `SEC-002`, `PII-004`, `SAN-003`, `ANO-001`,
-  `GW-001`, `GW-002`, `GW-003`, `PII-900`. Suppressions, SIEM rules and dashboards bind to them; changing
-  one is a breaking change. Adding is fine, and `message` text is free to reword.
-- **Scanners detect, the policy decides.** A `ContentScanner` returns findings and a
-  score; it never decides to block. Logic of the form "block above score X" must not
-  move into a scanner — thresholds have to stay changeable without touching a
-  detection rule.
-- **Pipeline order is fixed** (see `docs/DECISIONS.md`): rate guard → size guard →
-  malware → injection → PII masking → DLP → semantic cache → upstream. Masking
-  must stay *before* cache key construction, and the cache lookup must stay
-  *after* the firewall.
-- **Normalization is for comparison only.** `TextNormalizer` builds a detection
-  surface; what gets forwarded is always the merely sanitized text. Folding
-  homoglyphs in the payload would destroy legitimate non-Latin content.
-- **Fail-closed stays fail-closed.** An unknown source type resolves to `untrusted`,
-  not `neutral` — do not "fix" that default.
-- **PII findings do not block.** They carry weight 0 and yield `.allowModified`; the
-  density guard with `onDensityExceeded: "abstain"` is the single exception.
-- **No hand-written TLS or crypto.** The server binds to loopback by default and
-  termination is the operator's job via a reverse proxy.
-- **Identity claims are never believed on their own.** The default
-  `PrincipalResolver` ignores the identity headers rather than honouring them,
-  so no caller can select a cache partition. A claim presented without a valid
-  credential is answered with 401, never with a silent fallback to anonymous.
-- **The cache stores masked responses.** What goes into `SemanticCache` still
-  carries placeholders; the de-masked text belongs to one requester only.
-  Storing the unmasked answer would turn the cache into a PII leak between
-  users of the same partition.
-- **The cache never blocks a request.** It is a cost lever, not a protection
-  stage: its only legitimate failure is a miss. It is exempt from the
-  fail-closed budget and must not mark a decision `degraded` — that word is
-  reserved for an incomplete *security* verdict.
-- **Payload leaves the process through the quarantine or not at all.**
-  `QuarantineSink` is the one path allowed to retain content, and it is off by
-  default with three levels and a hard retention. Do not widen it silently: if
-  `masked` is asked for and no PII stage is configured, the entry drops to
-  `counts` rather than storing raw text, and `QuarantineSample.detail` always
-  states what was actually kept.
-- **Masking sessions are never written to disk and never guessed.**
-  `MaskingSessionStore` holds cleartext mappings, so it stays in memory; a
-  lookup that finds nothing returns `nil` and the caller falls back to
-  `MaskingSession.empty`, which sends the answer out with placeholders
-  standing. Resolving from the global vault instead would be the
-  multi-tenant-unsafe return path the session type exists to avoid.
+## Pull requests
+
+- Keep a pull request to one topic and describe what changes and why.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org)
+  (`fix:`, `feat:`, `docs:`, `test:`, `refactor:`, `ci:`, `chore:`), written in
+  English and in the imperative.
+- Add or update tests for behavior changes.
+- Add a line to [CHANGELOG.md](CHANGELOG.md) under "Unreleased" for anything a
+  user would notice.
+- The design rules are in [docs/architecture.md](docs/architecture.md). A
+  change that contradicts one of them updates that file in the same pull
+  request and states the reason.
+
+## Invariants
+
+Pull requests that break one of these are declined.
+
+- Foundation is the only dependency.
+- Audit events never carry payload: rule IDs, categories, sizes and timings,
+  but no prompt text and no match excerpts, not even for debugging.
+- Rule IDs are stable (see [docs/rules.md](docs/rules.md)). Adding an ID is
+  fine, changing one is a breaking change. Finding messages may be reworded.
+- Scanners detect, the policy decides. A `ContentScanner` returns findings and
+  a score and never blocks. Thresholds stay in `GatewayPolicy`.
+- The pipeline order is fixed: rate guard, size guard, malware, injection,
+  secret redaction, PII masking, DLP, cache lookup, upstream. Masking stays
+  before the cache key is built, and the cache lookup stays after the firewall
+  stages.
+- Normalization is for detection only. What is forwarded is the sanitized
+  text, never the normalized surface.
+- Fail closed. An unknown source type resolves to `untrusted`.
+- PII findings do not block. The density guard with
+  `onDensityExceeded: abstain` is the only exception.
+- No hand-written TLS or cryptography.
+- Identity claims are not trusted on their own. The default resolver ignores
+  identity headers, and a claim without a valid secret gets 401.
+- The cache stores masked responses and never blocks a request.
+- Payload is retained only through `QuarantineSink`, which is off by default.
+  If `masked` is requested and no PII stage is configured, the entry falls
+  back to `counts`.
+- Masking sessions stay in memory. A missing session is never resolved from
+  the vault.
 
 ## Conventions
 
-- Every source file starts with `// Copyright (c) 2026 Tommy Stellmacher` and
+- Every source file starts with the copyright line and
   `// SPDX-License-Identifier: Apache-2.0`.
-- Comments are German and transliterated without umlauts in source files
-  (`Groessen`, `aendern`); Markdown under `docs/` and the README use real umlauts.
-- Comments explain **why**, not what — match the existing tone rather than
-  annotating the obvious.
-- Tests are XCTest, grouped by behaviour rather than one class per type. PII tests
-  run with `baseDirectory: nil` (in-memory vault, deterministic).
-- Concurrent state lives in actors; everything publicly visible is `Sendable`.
+- Code, comments and documentation are written in English.
+- Comments explain why, not what. Describe the current behavior, not how the
+  code got there. History belongs in commit messages.
+- Tests use XCTest and are grouped by behavior. PII tests use
+  `baseDirectory: nil` (in-memory vault).
+- Shared mutable state lives in actors. Public types are `Sendable`.

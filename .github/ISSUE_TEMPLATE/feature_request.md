@@ -6,20 +6,19 @@ labels: enhancement
 assignees: ''
 ---
 
-**Scope note:** this repository implements exactly one box — the gateway with
-its input firewall and semantic cache. Policy engines, routers, agent loops
-and output guardrails are neighbouring boxes and out of scope
-(see [docs/DECISIONS.md](../../blob/main/docs/DECISIONS.md)).
+Scope: this project is an input firewall and cache in front of one upstream.
+Routing between providers, policy engines, agent loops and output guardrails
+are out of scope (see [docs/architecture.md](../../blob/main/docs/architecture.md)).
 
 ## The problem
 
-<!-- What can the gateway not do today, and in which situation does that hurt? -->
+<!-- What can the gateway not do today, and where does that hurt? -->
 
 ## Proposed direction
 
-<!-- Rough idea is enough. Note that scanners detect and the policy decides —
-     a proposal that moves blocking logic into a scanner will be reshaped. -->
+<!-- A rough idea is enough. Scanners detect and the policy decides, so
+     blocking logic does not move into a scanner. -->
 
 ## Alternatives considered
 
-<!-- Including: can it be done outside the box, e.g. in the reverse proxy? -->
+<!-- For example: can it be done in the reverse proxy? -->
