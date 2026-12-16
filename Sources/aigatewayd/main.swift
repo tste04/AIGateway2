@@ -155,7 +155,9 @@ if let next = configuration.nextStageURL {
     service = GatewayService(
         configuration: configuration.gateway,
         pipeline: pipeline,
-        downstream: StageDownstream(url: next),
+        downstream: StageDownstream(
+            url: next,
+            client: UpstreamClient(timeout: configuration.gateway.upstreamTimeoutSeconds)),
         principals: principals,
         rateGuard: rateGuard,
         onAudit: { note("audit", auditFields($0)) },

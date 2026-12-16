@@ -28,7 +28,8 @@ public struct GatewayConfiguration: Sendable {
     /// Operating limits of the HTTP server (see `HTTPServer`).
     public var readTimeoutSeconds: Int
     public var maxConcurrentConnections: Int
-    /// Timeout of the upstream call in seconds. Proxy mode only.
+    /// Timeout of the upstream call in seconds. A `Downstream` passed to
+    /// `GatewayService` brings its own client and timeout.
     public var upstreamTimeoutSeconds: TimeInterval
 
     public init(port: UInt16 = 8080, loopbackOnly: Bool = true,
