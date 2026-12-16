@@ -1,9 +1,14 @@
-# Haelt die gepinnten GitHub-Actions aktuell (checkout@v4 usw.).
-# Package-Abhaengigkeiten gibt es bewusst keine — Foundation ist die einzige,
-# daher kein swift-Oekosystem hier.
+# Keeps the GitHub Actions and the Docker base images current. There is no
+# Swift ecosystem entry because the package has no dependencies.
 version: 2
 updates:
   - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    labels:
+      - ci
+  - package-ecosystem: docker
     directory: /
     schedule:
       interval: weekly

@@ -5,35 +5,42 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-  # Woechentlicher Lauf auch ohne Push: Runner-Images, Container-Basis und
-  # Actions driften weiter, waehrend das Repo stillsteht — ein Bruch soll
-  # dann auffallen, nicht erst beim naechsten inhaltlichen Commit.
+  # Weekly run so that drift in runner images, containers and actions shows up
+  # without waiting for the next commit.
   schedule:
     - cron: "17 6 * * 1"
 
-# Der Workflow liest nur den Checkout — mehr Rechte braucht das Token nicht.
 permissions:
   contents: read
 
-# Ein neuer Push auf denselben Ref macht den laufenden Lauf gegenstandslos;
-# main-Laeufe laufen aus, damit jede Commit-SHA ihr Ergebnis behaelt.
+# A newer push to the same ref supersedes a running build. Runs on main are
+# never cancelled so that every commit keeps its result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-# Zwei Plattformen, weil der Code beide bedient: der HTTP-Server waehlt ueber
-# `#if canImport(Darwin)` zwischen write(2) und send(2) samt SO_NOSIGPIPE, und
-# `UpstreamClient` zwischen Foundation und FoundationNetworking. Ein Lauf allein
-# laesst genau diese Zweige ungeprueft.
 jobs:
-  linux:
-    name: Linux (Swift 5.10)
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
-    container: swift:5.10
     steps:
       - uses: actions/checkout@v7
-      # Der Container laeuft als root, der Checkout gehoert einem anderen
-      # Nutzer — ohne das bricht git mit "dubious ownership" ab.
+      - name: Lint
+        run: Scripts/lint.sh
+
+  # Linux and macOS both run because the code branches on canImport(Darwin)
+  # for the socket write path and on FoundationNetworking.
+  linux:
+    name: Linux (Swift ${{ matrix.swift }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        swift: ["5.10", "6.4"]
+    container: swift:${{ matrix.swift }}
+    steps:
+      - uses: actions/checkout@v7
+      # The container runs as root and the checkout belongs to another user.
       - name: Trust the checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Version
@@ -54,3 +61,20 @@ jobs:
         run: swift build --build-tests
       - name: Test
         run: swift test
+
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build
+        run: docker build -t aigateway:ci .
+      - name: Smoke test
+        run: |
+          docker run -d --name gateway -p 127.0.0.1:8080:8080 aigateway:ci
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if curl -fsS http://127.0.0.1:8080/healthz; then exit 0; fi
+            sleep 1
+          done
+          docker logs gateway
+          exit 1
