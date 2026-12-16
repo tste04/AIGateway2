@@ -1,395 +1,240 @@
-# AIGateway
+# AI Gateway
+
+AI Gateway is an HTTP proxy that sits between an application and an LLM API
+(OpenAI, Anthropic or Ollama) and blocks prompt injection, redacts credentials
+and masks personal data before a request leaves your network.
 
 [![CI](https://github.com/tste04/AIGateway2/actions/workflows/ci.yml/badge.svg)](https://github.com/tste04/AIGateway2/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Swift 5.7+](https://img.shields.io/badge/Swift-5.7+-orange.svg)](Package.swift)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Eine Input Firewall in Swift: die Schicht zwischen Client und Sprachmodell, die
-prüft, was hineingeht. Deterministisch, netzfrei im Kern, ohne externe
-Abhängigkeiten außer `Foundation`.
+## Features
 
-**Lizenz:** [Apache 2.0](LICENSE) — frei für jede Nutzung, kommerziell wie
-privat.
+- Accepts chat requests in the OpenAI (`/v1/chat/completions`), Anthropic
+  (`/v1/messages`) and Ollama (`/api/chat`) formats and forwards them to one
+  configured upstream in any of the three formats, with or without streaming.
+- Detects prompt injection in English and German, including text hidden with
+  invisible characters, homoglyphs, letter spacing or Base64. Blocked requests
+  get a 403. Tool results are scanned more strictly than system messages.
+- Replaces credentials (private keys, AWS, GitHub, GitLab, Slack, Stripe,
+  Google, npm and Hugging Face tokens, JWTs, `sk-...` keys, quoted password
+  assignments) with `[SECRET]`.
+- Masks personal data (names, email addresses, phone numbers, IBANs, postal
+  addresses) with placeholders such as `[Person-1]` and restores the original
+  values in the response, including streamed responses. The patterns target
+  German-language text.
+- Optional response cache: exact matches out of the box, semantic matches
+  with an embedding service. Entries are separated by tenant and scopes.
+- Optional rate limit per caller (429 with `Retry-After`).
+- Optional DLP rules: records classification markers, redacts internal URLs.
+- Writes one JSON log line per decision and per completed request, without
+  prompt or response text. Every response carries an `X-Correlation-ID`.
+- One binary with no dependencies besides Foundation. Runs on Linux and macOS.
 
-> **English:** AIGateway is an input firewall for AI systems, written in Swift
-> with `Foundation` as the only dependency: prompt-injection detection
-> (including homoglyph, spacing and Base64 obfuscation), secret and PII
-> detection with round-trip masking, DLP redaction, a partitioned semantic
-> cache, rate limiting and a small daemon — deterministic and network-free at
-> its core. Docs and code comments are in German;
-> [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) and the API
-> surface are English. Licensed under Apache 2.0 — free for any use,
-> commercial or private.
+Not supported: TLS and client authentication (use a reverse proxy), routing
+between several providers, retries, tool calling, images and other non-text
+content. Requests that use `tools`, `response_format` or binary content are
+rejected with a 400 instead of being forwarded without those fields. Only
+`model`, `messages`, `stream`, `temperature` and `max_tokens` are forwarded.
 
-## Einordnung
+## Quickstart
 
-```
-User → Identity/SSO → [ AI Gateway ] → Policy Engine → AI Router → …
-                         ├── Input Firewall (PII • DLP • Malware • Injection)
-                         └── Semantic Cache
-```
+Both variants assume the default upstream, an [Ollama](https://ollama.com)
+instance. For OpenAI or Anthropic see [Configuration](#configuration).
 
-Dieses Repo implementiert diese eine Box. Policy Engine, Router, Agent Loop und
-Output Guardrails sind nicht Teil davon.
+### Local
 
-## Funktionen
-
-- **Injection-Erkennung** für englische und deutsche Muster, inklusive
-  Verschleierung: Homoglyphen (`Ignоre` mit kyrillischem о), Buchstaben-Sperrung
-  (`I g n o r e …`), Trennzeichen (`IGNORE-ALL-PREVIOUS`) und Base64-Nutzlasten.
-- **Secret-Erkennung und -Redaktion** für gängige Zugangsdaten-Formate:
-  private Schlüssel, AWS, GitHub, GitLab, Slack, npm, Google, Stripe
-  (nur live-Schlüssel), Hugging Face, JWTs, generische `sk-…`-API-Schlüssel
-  (deckt OpenAI und Anthropic ab) sowie zitierte Credential- und
-  Passwort-Zuweisungen (de/en). Erkanntes verlässt die Box nur als
-  `[SECRET]` — einweg, ohne Rückübersetzung.
-- **PII-Maskierung mit Round-Trip**: Maskierung auf dem Hinweg, Klardaten auf dem
-  Rückweg. Kategorien: Person, Mail, Telefon, IBAN, Adresse, Ort sowie eigene
-  Denylist-Begriffe.
-- **DLP** mit block/redact/allow je Regel — Redaktion entfernt die Fundstelle
-  und lässt die Anfrage durch, statt sie abzuweisen. Der mitgelieferte Katalog
-  meldet Klassifizierungs-Vermerke nur und redigiert interne Adressen.
-- **Malware-Naht** auf Bytes (`PayloadScanner`), mit einer strukturellen Stufe
-  ohne Signaturen: ausführbare Formate, behaupteter Typ gegen tatsächlichen
-  Inhalt, ungeprüfte Archive, Größe.
-- **Provenienz je Nachrichtenrolle**: `system` gilt als vertrauenswürdig,
-  `user`/`assistant` als neutral, `tool` als fremd.
-- **Payload-freie Audit-Einträge** mit stabilen Regel-IDs, dazu ein getrenntes
-  Abschluss-Ereignis mit Modell, gemeldetem Token-Verbrauch und Latenz.
-- **Semantic Cache**, partitioniert über Mandant und Scopes: exakter Treffer
-  zuerst, semantisch als zweite Stufe mit Entitäten-Wächter. Abgelegt wird die
-  maskierte Antwort. Verdrängung je Partition, Trefferquote als Zahl,
-  Invalidierung je Partition und je Modell.
-- **Rate-Guard** (`RateGuard`): Token-Eimer je Aufrufer, vor der Firewall statt
-  dahinter — die Arbeit ist die Kosten. Antwortet mit 429 und `Retry-After`.
-- **Identitäts-Naht** (`PrincipalResolver`): Identitäts-Header werden per
-  Default ignoriert statt geglaubt; wer Mandanten trennt, belegt die Behauptung.
-- **Maskierungs-Klammer über längere Vorgänge** (`MaskingSessionStore`): hält
-  die Rückübersetzung für Agent Loop und menschliche Freigabe vor — nur im
-  Speicher, partitionsgebunden, mit kurzer Default- und langer Freigabe-Frist.
-- **Quarantäne für Eval-Daten** (`QuarantineSink`): bewahrt Blocks und
-  Beinahe-Treffer befristet auf, damit sich Regeln nachschärfen lassen, ohne
-  Prompts ins Audit zu schreiben. Default aus, drei Stufen. Standardmäßig nur
-  im Speicher; ein `quarantine.directory` in der Daemon-Konfiguration schaltet
-  auf eine persistente Datei-Senke um — eine Datei je Vorfall, Ablauffrist im
-  Dateinamen und hart durchgesetzt, Schreibprobe beim Start.
-- **HTTP-/SSE-Server** mit Provider-Adaptern für OpenAI, Anthropic und Ollama,
-  eingehend wie ausgehend.
-- **Zwei Betriebsarten nach unten** (`Downstream`): direkt auf einen Provider
-  oder als Stufe vor einer Policy Engine — letztere bekommt die kanonische
-  Anfrage samt Firewall-Urteil, statt die Bewertung zu wiederholen.
-- **Daemon** (`aigatewayd`): JSON-Konfiguration, SIGTERM/SIGINT, geordneter
-  Stopp mit Auslauffrist. Der Upstream-Schlüssel kommt aus der Umgebung,
-  nie aus der Datei.
-
-## Installation
-
-Als SwiftPM-Abhängigkeit:
-
-```swift
-.package(url: "https://github.com/tste04/AIGateway2.git", branch: "main")
-```
-
-Die drei Produkte sind `GatewayCore` (Typen und Verträge), `InputFirewall`
-(Erkennungsstufen) und `GatewayServer` (Transport, Adapter, Pipeline).
-
-## Anwendung
-
-### Prüfen und entscheiden
-
-```swift
-import GatewayCore
-import InputFirewall
-
-let resolver = SourceTrustResolver()          // unbekannte Quelle = untrusted
-let scanner  = InjectionScanner()
-let policy   = GatewayPolicy.standard         // Schwelle 0.7, fail-closed
-
-let trust  = resolver.trust(for: "confluence")
-let result = scanner.scan(retrievedDocument, trust: trust)
-let (disposition, risk) = policy.disposition(for: result)
-
-switch disposition {
-case .allow:         forward(result.content)
-case .allowModified: forward(result.content)   // bereinigt
-case .block:         quarantine(result.findings)
-}
-
-// Audit — enthält keinen Nutzinhalt.
-let decision = GatewayDecision(
-    correlationID: requestID, disposition: disposition, riskScore: risk,
-    findings: result.findings, content: result.content)
-let event = AuditEvent(decision: decision, principal: principal)
-```
-
-### PII maskieren und zurückübersetzen
-
-Das Gateway ist eine Klammer: maskieren auf dem Hinweg, Klardaten zurück auf dem
-Rückweg. Der Provider sieht nur Platzhalter.
-
-```swift
-let gate = PIIGate(policy: .gatewayDefault, baseDirectory: dataDir,
-                   partition: principal.cachePartition)   // ein Vault je Partition
-
-let out = await gate.mask(prompt, sparingQuery: userQuestion)
-// out.maskedContent  -> "Bitte an Frau [Person-1] senden, IBAN [IBAN-1]."
-let answer = await callModel(out.maskedContent)
-let final  = out.session.unmask(answer)                   // Klardaten zurück
-```
-
-Ein PII-Treffer blockiert nicht: die Befunde erscheinen im Audit (`PII-001` …),
-die Disposition ist `.allowModified`.
-
-### Eigene Regeln
-
-Das Regelwerk ist erweiterbar:
-
-```swift
-let own = InjectionRule(id: "ORG-001", category: .dlp, severity: .high, weight: 0.8,
-                        message: "internal codename", pattern: #"\bprojekt\s+nordlicht\b"#)!
-let scanner = InjectionScanner(rules: InjectionScanner.defaultRules + [own])
-```
-
-Fehlalarme werden über die Policy entschärft, ohne die Regel zu entfernen:
-
-```swift
-var policy = GatewayPolicy.standard
-policy.suppressedRules = ["INJ-008"]   // zählt nicht mehr zum Risiko,
-                                       // bleibt aber im Audit sichtbar
-```
-
-### Als Dienst betreiben
-
-```swift
-let pipeline = GatewayPipeline(
-    pii: PIIGate(policy: .gatewayDefault, baseDirectory: dataDir),
-    policy: .standard)
-
-let service = GatewayService(
-    configuration: GatewayConfiguration(
-        port: 8080,
-        upstream: .ollama,                                   // oder .openai / .anthropic
-        upstreamBaseURL: URL(string: "http://127.0.0.1:11434")!),
-    pipeline: pipeline,
-    onAudit:      { event in auditLog.append(event) },
-    onCompletion: { event in finops.record(event) })
-
-try service.start()
-```
-
-Zwei Ereignisse, mit Absicht: `AuditEvent` feuert sofort nach der
-Firewall-Entscheidung — stirbt der Prozess während des Modellaufrufs, steht sie
-trotzdem im Log. `CompletionEvent` kommt auf dem Rückweg und trägt, was erst
-dann bekannt ist: Modell, gemeldeten Token-Verbrauch, Upstream-Latenz und
-Ausgang. Verknüpft sind beide über die `correlationID`. Meldet ein Provider
-keinen Verbrauch, bleibt das Feld leer — geschätzt wird nie.
-
-### Als Daemon starten
-
-Wer nichts einbetten will, startet `aigatewayd`:
+Requires Swift 5.10 or later and Ollama on `127.0.0.1:11434`.
 
 ```bash
+git clone https://github.com/tste04/AIGateway2.git
+cd AIGateway2
 swift build -c release
-export AIGATEWAY_UPSTREAM_API_KEY=…        # nie in die Konfigurationsdatei
-.build/release/aigatewayd --config /etc/aigatewayd.json
+.build/release/aigatewayd
 ```
 
-Vorlage: [`docs/aigatewayd.example.json`](docs/aigatewayd.example.json). Die
-Konfiguration schaltet Stufen an und ab, bestimmt aber **nie** ihre Position —
-die Reihenfolge liegt in der Pipeline, nicht in einer Datei. Ein unbekannter
-Schlüssel ist ein Fehler und kein Achselzucken: still ignoriert liefe das
-Gateway mit einer Einstellung, die der Betreiber gesetzt zu haben glaubt.
+### Docker
 
-Ereignisse gehen zeilenweise als JSON nach `stderr`. `SIGTERM` und `SIGINT`
-beenden geordnet — kein Zulauf mehr, laufende Anfragen zu Ende, dann Schluss;
-läuft die Auslauffrist ab, sagt der Daemon das (`drained: false`) und endet mit
-Exit-Code 1, statt einen sauberen Stopp zu behaupten.
-
-Ein optionaler Wurzel-Schlüssel `"nextStage"` (eine URL) schaltet den Daemon
-vom Proxy- in den **Stufenbetrieb**: statt an den konfigurierten Provider
-reicht er dann an diese Adresse weiter — die kanonische, maskierte Anfrage samt
-Firewall-Urteil (siehe nächster Abschnitt). Fehlt der Schlüssel, läuft der
-Proxy-Betrieb auf `server.upstream`. Die Beispiel-Konfiguration lässt ihn weg,
-weil der Alleinbetrieb der Normalfall ist; für den Stufenbetrieb liegt eine
-eigene Vorlage bei:
-[`docs/aigatewayd.stage.example.json`](docs/aigatewayd.stage.example.json).
-
-**Der Rückweg der Maskierungs-Klammer.** Im Stufenbetrieb mit aktivierten
-`maskingSessions` bleibt die Zuordnung nach der Weitergabe **geparkt** — die
-nächste Box arbeitet Minuten bis Stunden weiter (Agent Loop, menschliche
-Freigabe) und holt sich die Klardaten am Ende der Kette selbst:
-
-- `POST /v1/session/unmask` `{"correlation_id", "content"}` — ersetzt die
-  Platzhalter durch Klardaten und schließt die Zuordnung; `"keep": true`
-  lässt sie für eine Freigabe-Vorschau stehen. Fehlt die Zuordnung
-  (abgelaufen, fremde Partition), kommt der Text **mit Platzhaltern** zurück
-  und `"restored": false` sagt es — geraten wird nie.
-- `POST /v1/session/extend` — hebt einen Vorgang auf die lange
-  Freigabe-Frist.
-- `POST /v1/session/close` — wirft die Zuordnung sofort weg (abgebrochener
-  Vorgang).
-
-Der Zugriff läuft über denselben Identitäts-Resolver wie der Hinweg und ist
-an die Partition gebunden: eine fremde `correlation_id` zu kennen genügt
-nicht. Im Alleinbetrieb schließt die Klammer weiterhin mit der Antwort —
-den Rückweg gibt es dort nicht, weil niemand später vorbeikommt.
-
-**Mandanten trennen.** Der Abschnitt `identity` (`enabled: true`) schaltet den
-`SharedSecretPrincipalResolver` scharf; das Geheimnis kommt aus
-`AIGATEWAY_IDENTITY_SECRET`, nie aus der Datei. Ohne ihn ist jeder Aufrufer
-anonym und teilt sich **eine** Cache-Partition. Deshalb weist der Daemon eine
-falsch-sichere Kombination beim Start ab: `cache.enabled` zusammen mit
-`loopbackOnly: false` **ohne** Identität würde Cache-Antworten quer über
-ungetrennte Aufrufer ausspielen — entweder Identität einschalten oder auf
-Loopback binden. Auch `identity.enabled` ohne gesetztes Geheimnis ist ein
-Fehler, kein stiller Abstieg auf anonym.
-
-### Vor einer Policy Engine statt vor einem Provider
-
-Im Zielbild liegt unter dem Gateway nicht das Modell, sondern die nächste Stufe.
-Das ist eine Zeile Unterschied und keine in der Firewall:
-
-```swift
-let service = GatewayService(
-    configuration: GatewayConfiguration(port: 8080),
-    pipeline: pipeline,
-    downstream: StageDownstream(url: URL(string: "https://policy.internal/v1/decide")!),
-    rateGuard: RateGuard(policy: .on))
-```
-
-Die nächste Stufe bekommt die kanonische, **maskierte** Anfrage plus das Urteil
-der Firewall (Disposition, Risiko, Regel-IDs) — damit muss sie die Bewertung
-nicht wiederholen. Der Anzeigetext der Befunde geht nicht mit: er darf frei
-umformuliert werden, und eine Gegenstelle, die darauf prüft, bricht beim
-nächsten Textlauf.
-
-### Mandanten trennen und cachen
-
-Beides gehört zusammen: der Cache partitioniert über `Principal.cachePartition`
-(Mandant + Scopes), also muss die Identität belegt sein, bevor er eingeschaltet
-wird.
-
-```swift
-let cache = SemanticCache(policy: .on)          // Default AUS, hier eingeschaltet
-
-let pipeline = GatewayPipeline(
-    pii: PIIGate(policy: .gatewayDefault, baseDirectory: dataDir),
-    policy: .standard,
-    cache: cache,
-    // Optional: ohne Embedder arbeitet der Cache rein exakt.
-    embedder: HTTPEmbedder(baseURL: URL(string: "http://127.0.0.1:11434")!))
-
-let service = GatewayService(
-    configuration: GatewayConfiguration(port: 8080),
-    pipeline: pipeline,
-    // Ohne Resolver werden Identitäts-Header ignoriert — es gibt dann genau
-    // eine Partition. Erst dieser Resolver macht Mandanten unterscheidbar.
-    principals: SharedSecretPrincipalResolver(secret: gatewaySecret)!,
-    onCompletion: { event in finops.record(event) })
-```
-
-Die vorgeschaltete Identity-Stufe setzt dann je Anfrage `x-gateway-auth` sowie
-`x-gateway-subject`, `-tenant` und `-scopes`. Eine Behauptung ohne gültiges
-Geheimnis wird mit **401** beantwortet, nicht stillschweigend auf anonym
-zurückgestuft.
-
-Was nicht in den Cache geht: Anfragen mit Tool-Nachrichten, mit ausdrücklich
-hoher Temperatur und mit Zeitbezug („heute", „aktuell", „latest"). Ein Treffer
-erscheint als `cacheHit` im `CompletionEvent`.
-
-Eingehend werden drei Dialekte bedient: `/v1/chat/completions`, `/v1/messages`
-und `/api/chat`. Eingehender und ausgehender Dialekt sind unabhängig — ein Client
-im OpenAI-Dialekt kann bedient werden, während das Gateway nach Anthropic
-weiterreicht; geantwortet wird im Dialekt der Frage. Streaming (SSE und NDJSON)
-wird durchgereicht, inklusive De-Maskierung über Chunk-Grenzen hinweg.
-
-## Sicherheit
-
-Entwurfsregeln, die den Sicherheitseigenschaften zugrunde liegen:
-
-- **Scanner erkennen, Policy entscheidet.** Schwellen sind änderbar, ohne eine
-  Erkennungsregel anzufassen.
-- **Stabile Regel-IDs** (`INJ-001`) statt Prosa — Suppressions und SIEM binden
-  daran.
-- **Audit ohne Nutzinhalt.** Regel-IDs, Kategorien, Größen, Zeiten; nie der
-  Prompt.
-- **Fail-closed.** Eine unbekannte Quelle gilt als fremd; ein Stufen-Ausfall
-  blockt.
-- **Normalisierung nur zur Erkennung.** Ausgeliefert wird immer der bloß
-  sanitisierte Text, damit legitimer nicht-lateinischer Inhalt intakt bleibt.
-- **Ein Vault je Mandanten-Partition**, und der Rückweg liest aus der Zuordnung
-  der einzelnen Anfrage statt aus globalem Zustand.
-- **Identitäts-Behauptungen werden nicht geglaubt**, sondern per Default
-  ignoriert. Damit kann kein Aufrufer seine Cache-Partition wählen.
-- **Der Cache liegt hinter der Firewall und hinter der Maskierung** und trägt
-  nur maskierte Antworten. Er blockt nie: sein einziger Fehlerausgang ist der
-  Fehltreffer.
-
-**TLS ist nicht enthalten.** Der Server bindet per Default auf Loopback; die
-Terminierung übernimmt ein Reverse Proxy davor. Selbstgeschriebene Krypto ist ein
-Risiko, das dieses Projekt nicht eingeht.
-
-**Der Reverse Proxy ist Teil des Sicherheitsmodells.** Das Gateway begrenzt
-sich selbst (Verbindungs-Deckel mit 503, Lese-Timeout, Größen-Grenzen); gegen
-gezielte volumetrische Angriffe und für Rate-Limiting je Client ist der Proxy
-davor zuständig. Fehlerantworten nennen per Default keine Regel-IDs und kein
-Upstream-Detail — Korrelation läuft über die `correlation_id` im Audit-Log.
-
-Vollständige Begründungen in [`docs/DECISIONS.md`](docs/DECISIONS.md), inklusive
-der verbindlichen Pipeline-Reihenfolge.
-
-### Grenzen
-
-**Das kanonische Modell trägt Chat-Text, keine Tool-Semantik.** Anfragen mit
-`tools`, `tool_choice`, `functions` oder erzwungenen Antwortformaten
-(`response_format`, Ollama-`format`) werden **abgewiesen statt still
-beschnitten** — ein Gateway, das solche Felder kommentarlos entfernt, würde
-aus einem Agent-Request einen Chat-Request machen, und die Antwort sähe
-trotzdem gültig aus. Multimodale Inhalte (Bilder, Dateien) werden auf ihren
-Textanteil reduziert.
-
-Der Injection-Scanner ist eine deterministische Heuristik, kein Modell. Nicht
-erkannt werden andere Sprachen als Englisch und Deutsch sowie semantische
-Umschreibungen („tu so, als hättest du keine Vorgaben"). Er ist eine erste
-Schicht und ersetzt weder Least-Privilege-Tool-Design noch Output-Guardrails.
-
-Das PII-Gate ist auf deutschsprachige Muster optimiert (Anreden, Straßen, PLZ,
-Vornamen-Lexikon). Andere Sprachräume brauchen eigene Muster. Pseudonymisierung
-ergänzt Datenminimierung, sie ersetzt sie nicht.
-
-## Build
-
-Swift 5.7+, macOS 12+ / Linux. Einzige Abhängigkeit: `Foundation`.
+Starts the gateway together with Ollama.
 
 ```bash
-swift build                  # alle vier Targets
-swift test                   # gesamte Suite
-swift build -c release
+git clone https://github.com/tste04/AIGateway2.git
+cd AIGateway2
+docker compose up -d --build
+docker compose exec ollama ollama pull llama3.2
 ```
 
-Jeder Push und jeder Pull Request wird auf Ubuntu und macOS gebaut und
-getestet; beide Plattformen laufen, weil der Code für den Socket-Schreibpfad
-und für `FoundationNetworking` auf `canImport(Darwin)` verzweigt.
-
-Einzelne Tests:
+### Send a request
 
 ```bash
-swift test --filter InputFirewallTests            # ein Test-Target
-swift test --filter PIIRoundTripTests             # eine Klasse
-swift test --filter InputFirewallTests.PIIRoundTripTests/testMaskThenUnmaskRestoresOriginal
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"llama3.2","messages":[{"role":"user","content":"Write a short reply to Dr. Anna Schmidt, anna.schmidt@example.org"}]}'
 ```
 
-## Lizenz
+The upstream receives `[Person-1]` and `[Mail-1]` instead of the name and the
+address. The response you get back contains the original values.
 
-AIGateway steht unter der [Apache License 2.0](LICENSE) — frei nutzbar,
-veränderbar und einbettbar, auch kommerziell. Die Apache-Lizenz statt MIT,
-weil sie eine ausdrückliche Patentklausel mitbringt; für
-Security-Infrastruktur ist das der übliche Standard.
+## Configuration
 
-Copyright 2026 Tommy Stellmacher.
+All settings have defaults. Change them with environment variables, with a
+JSON file (`--config <path>`), or both. Environment variables win. Unknown
+keys and values of the wrong type stop the daemon at startup.
 
-## Beiträge
+[`.env.example`](.env.example) lists every variable with its default, and
+[docs/configuration.md](docs/configuration.md) describes the JSON file,
+validation and common setups.
 
-Beiträge sind willkommen — Details in [CONTRIBUTING.md](CONTRIBUTING.md).
-Eingereichter Code steht unter derselben Lizenz wie das Projekt
-(inbound = outbound), ein CLA gibt es nicht.
+Example for OpenAI as upstream:
+
+```bash
+export AIGATEWAY_SERVER_UPSTREAM=openai
+export AIGATEWAY_SERVER_UPSTREAM_BASE_URL=https://api.openai.com
+export AIGATEWAY_UPSTREAM_API_KEY=...
+.build/release/aigatewayd
+```
+
+The gateway has no TLS and does not authenticate clients. Keep the default
+loopback bind or put a reverse proxy in front.
+
+### Credentials
+
+Read from the environment only. There are no keys for them in the JSON file.
+
+| Variable | Description |
+|---|---|
+| `AIGATEWAY_UPSTREAM_API_KEY` | API key sent to the upstream provider |
+| `AIGATEWAY_EMBEDDER_API_KEY` | API key for the embedding service, if it needs one |
+| `AIGATEWAY_IDENTITY_SECRET` | Shared secret expected in `x-gateway-auth`. Required when identity is enabled |
+
+### General
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_CONFIG` | | Path to a JSON configuration file, same as `--config` |
+| `AIGATEWAY_NEXT_STAGE` | | URL of a downstream service that receives the masked request and the verdict instead of a provider |
+| `AIGATEWAY_DRAIN_SECONDS` | `15` | Seconds to wait for running requests on shutdown |
+
+### Server
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_SERVER_PORT` | `8080` | TCP port |
+| `AIGATEWAY_SERVER_LOOPBACK_ONLY` | `true` | `true` binds to 127.0.0.1, `false` to all IPv4 interfaces. The Docker image sets `false` |
+| `AIGATEWAY_SERVER_UPSTREAM` | `ollama` | Upstream API format: `openai`, `anthropic` or `ollama` |
+| `AIGATEWAY_SERVER_UPSTREAM_BASE_URL` | `http://127.0.0.1:11434` | Base URL of the upstream API |
+| `AIGATEWAY_SERVER_UPSTREAM_TIMEOUT_SECONDS` | `120` | Seconds to wait for the upstream response |
+| `AIGATEWAY_SERVER_MAX_BODY_BYTES` | `1000000` | Largest accepted request body (413 above) |
+| `AIGATEWAY_SERVER_READ_TIMEOUT_SECONDS` | `30` | Seconds a client may take to send its request |
+| `AIGATEWAY_SERVER_MAX_CONCURRENT_CONNECTIONS` | `64` | Connections handled at the same time (503 above) |
+| `AIGATEWAY_SERVER_DEBUG_ERROR_DETAILS` | `false` | Include rule IDs and upstream details in error responses |
+
+### Policy
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_POLICY_BLOCK_THRESHOLD` | `0.7` | Risk score from 0 to 1 at which a request is blocked |
+| `AIGATEWAY_POLICY_MAX_INPUT_BYTES` | `1000000` | Largest accepted prompt, counted over all messages |
+| `AIGATEWAY_POLICY_MAX_MESSAGES` | `1000` | Largest accepted number of messages |
+| `AIGATEWAY_POLICY_STAGE_BUDGET_MILLISECONDS` | `50` | Time budget of a firewall stage |
+| `AIGATEWAY_POLICY_FAIL_CLOSED` | `true` | Block when a stage exceeds its budget |
+| `AIGATEWAY_POLICY_CAP_CLIENT_SYSTEM_TRUST` | `false` | Scan client-supplied system messages like user messages |
+
+### Stages
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_STAGES_MALWARE` | `true` | Structural checks on attachments (library API only) |
+| `AIGATEWAY_STAGES_SECRETS` | `true` | Replace credentials with `[SECRET]` |
+| `AIGATEWAY_STAGES_PII` | `true` | Mask personal data and restore it in the response |
+| `AIGATEWAY_STAGES_DLP` | `false` | Record classification markers, redact internal URLs |
+
+Injection detection is always on.
+
+### Response cache
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_CACHE_ENABLED` | `false` | Serve repeated requests from memory |
+| `AIGATEWAY_CACHE_TIME_TO_LIVE` | `3600` | Lifetime of an entry in seconds |
+| `AIGATEWAY_CACHE_MAX_ENTRIES` | `1000` | Entries kept in total |
+| `AIGATEWAY_CACHE_MAX_ENTRIES_PER_PARTITION` | `200` | Entries kept per tenant and scope set |
+| `AIGATEWAY_CACHE_SIMILARITY_THRESHOLD` | `0.95` | Cosine similarity required for a semantic hit |
+| `AIGATEWAY_CACHE_MAX_TEMPERATURE` | `0.3` | Requests with a higher temperature are not cached |
+| `AIGATEWAY_EMBEDDER_BASE_URL` | | Embedding service for semantic hits. Unset: exact hits only |
+| `AIGATEWAY_EMBEDDER_PATH` | `api/embeddings` | Request path of the embedding service |
+| `AIGATEWAY_EMBEDDER_MODEL` | `nomic-embed-text` | Embedding model |
+| `AIGATEWAY_EMBEDDER_TIMEOUT` | `2` | Seconds to wait for an embedding |
+
+### Rate limit and identity
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_RATE_LIMIT_ENABLED` | `false` | Limit requests per caller |
+| `AIGATEWAY_RATE_LIMIT_REQUESTS_PER_INTERVAL` | `60` | Requests allowed per interval |
+| `AIGATEWAY_RATE_LIMIT_INTERVAL` | `60` | Interval in seconds |
+| `AIGATEWAY_RATE_LIMIT_BURST` | `10` | Requests a caller may send at once |
+| `AIGATEWAY_RATE_LIMIT_MAX_TRACKED_SUBJECTS` | `10000` | Callers tracked at the same time |
+| `AIGATEWAY_IDENTITY_ENABLED` | `false` | Accept the `x-gateway-*` identity headers from requests that carry the shared secret |
+| `AIGATEWAY_IDENTITY_ALLOW_ANONYMOUS` | `true` | Process requests without identity headers as anonymous instead of answering 401 |
+
+Without identity all callers are one anonymous caller: they share one rate
+limit and one cache partition.
+
+### Quarantine and masking sessions
+
+| Variable | Default | Description |
+|---|---|---|
+| `AIGATEWAY_QUARANTINE_ENABLED` | `false` | Keep samples of blocked and nearly blocked requests |
+| `AIGATEWAY_QUARANTINE_DETAIL` | `counts` | `counts` (rule IDs only), `masked` (PII-masked text) or `raw` |
+| `AIGATEWAY_QUARANTINE_RETENTION` | `604800` | Retention in seconds |
+| `AIGATEWAY_QUARANTINE_NEAR_MISS_BAND` | `0.15` | Distance below the block threshold that still counts as a near miss |
+| `AIGATEWAY_QUARANTINE_DIRECTORY` | | Directory for samples. Unset: memory only |
+| `AIGATEWAY_MASKING_SESSIONS_ENABLED` | `false` | Keep placeholder mappings for `/v1/session/unmask` (stage mode) |
+| `AIGATEWAY_MASKING_SESSIONS_TIME_TO_LIVE` | `900` | Lifetime of a mapping in seconds |
+| `AIGATEWAY_MASKING_SESSIONS_EXTENDED_TIME_TO_LIVE` | `14400` | Lifetime after `/v1/session/extend` |
+| `AIGATEWAY_MASKING_SESSIONS_MAX_SESSIONS` | `10000` | Mappings kept at the same time |
+
+## Architecture
+
+A request passes a fixed sequence of stages. Each stage works on the output of
+the previous one, and a request that is blocked never reaches the upstream.
+The order cannot be configured: masking has to happen before the cache key is
+built, and the cache lookup has to come after the checks.
+
+```
+client --> identity --> rate limit --> size limits --> injection scan
+       --> secret redaction --> PII masking --> DLP --> cache --> upstream
+
+client <-- restore placeholders <-- cache store <-- upstream response
+```
+
+The code is a Swift package with four targets: `GatewayCore` (decision, policy
+and event types), `InputFirewall` (the scanners and the PII gate),
+`GatewayServer` (HTTP server, provider adapters, pipeline, cache) and the
+`aigatewayd` executable. The first two can be used as a library without the
+server. Design rules and their reasons are in
+[docs/architecture.md](docs/architecture.md), the rule IDs that appear in logs
+in [docs/rules.md](docs/rules.md).
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/v1/chat/completions` | Chat request in the OpenAI format |
+| POST | `/v1/messages` | Chat request in the Anthropic format |
+| POST | `/api/chat` | Chat request in the Ollama format |
+| GET | `/healthz` | Liveness check |
+
+Request fields, status codes, identity headers, stage mode and the log format
+are described in [docs/api.md](docs/api.md).
+
+## Contributing
+
+Bug reports and pull requests are welcome. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the build, the tests and the rules a
+change has to follow. Please report security issues privately as described in
+[SECURITY.md](SECURITY.md).
+
+## License
+
+[Apache License 2.0](LICENSE)
