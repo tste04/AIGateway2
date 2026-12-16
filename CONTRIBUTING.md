@@ -23,6 +23,10 @@ Scripts/lint.sh      # license headers, whitespace, example files
   (target) or `--filter InputFirewallTests.PIIRoundTripTests/testName`.
 - Tests must be deterministic. Do not depend on an order that Swift does not
   guarantee, such as iteration over a `Dictionary` or `Set`.
+- The redaction tests use made-up values in the format of real credentials. A
+  value that GitHub secret scanning reports goes into
+  `Tests/GatewayServerTests/SecretRedactionTests.swift`, which
+  `.github/secret_scanning.yml` excludes from scanning.
 - CI builds and tests on Linux and macOS for pull requests and for pushes to
   `main`. Both platforms matter because the code branches on
   `canImport(Darwin)` for the socket write path and on `FoundationNetworking`.
