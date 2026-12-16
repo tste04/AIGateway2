@@ -4,46 +4,27 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Rate-Guard
+// MARK: - Rate guard
 //
-// Die dritte Aufgabe der Gateway-Box neben Firewall und Cache: verhindern, dass
-// ein einzelner Aufrufer die Kosten oder die Verfuegbarkeit aller anderen
-// bestimmt.
+// Token bucket per caller. It runs in `GatewayService` between identity
+// resolution and the firewall stages, so a rejected request costs no scanning.
 //
-// **Er steht VOR der Pipeline, nicht darin.** Das ist der ganze Punkt: die
-// Arbeit IST die Kosten. Ein Rate-Guard, der erst nach Injection-, PII- und
-// DLP-Lauf greift, hat die Rechenzeit bereits ausgegeben, die er sparen
-// sollte. Deshalb liegt er in `GatewayService` zwischen Identitaet und
-// Firewall — frueher geht nicht, denn ohne festgestellte Identitaet gibt es
-// niemanden zu deckeln.
-//
-// Geschluesselt wird ueber das SUBJECT, nicht ueber `cachePartition`: die
-// Partition ist absichtlich geteilt (siehe `Principal.cachePartition`), das
-// Kontingent darf es nicht sein — sonst hungert ein Vielnutzer seine Kollegen
-// aus. Langfassung und Datum in docs/DECISIONS.md.
-//
-// EHRLICH DAZUGESAGT: mit dem Default-`AnonymousPrincipalResolver` heisst jeder
-// Aufrufer „anonymous", und der Guard ist eine Gesamtbremse statt einer
-// Pro-Aufrufer-Grenze. Wer pro Aufrufer deckeln will, braucht einen echten
-// `PrincipalResolver` — dieselbe Vorbedingung wie beim Cache, kein Zufall:
-// beide haengen daran, dass Identitaet BELEGT ist.
+// Buckets are keyed by subject, not by cache partition: a partition is shared
+// by callers with equal permissions, a quota must not be. With the default
+// `AnonymousPrincipalResolver` every caller is "anonymous" and the guard acts
+// as one global limit.
 
-/// Betriebsparameter des Rate-Guards.
 public struct RateLimitPolicy: Sendable, Equatable {
-    /// Default AUS. Wie jede Grenze, die Anfragen abweisen kann, ein Opt-in —
-    /// eine Bibliothek, die ungefragt drosselt, wird einmal eingebaut und
-    /// danach ausgebaut.
+    /// Off by default: a limit that can reject requests is opt-in.
     public var enabled: Bool
-    /// Nachfuellrate: so viele Anfragen je `interval`.
+    /// Refill rate: this many requests per `interval`.
     public var requestsPerInterval: Int
     public var interval: TimeInterval
-    /// Wie viele Anfragen auf einmal zulaessig sind. Ein Eimer ohne Spielraum
-    /// bestraft die normale Stossform echter Clients (eine Seite laedt, fuenf
-    /// Anfragen gehen gleichzeitig raus).
+    /// Bucket capacity. Real clients send short bursts (a page load fires
+    /// several requests at once), which a bucket without headroom would reject.
     public var burst: Int
-    /// Obergrenze der beobachteten Subjekte. Ohne sie waere die Buchhaltung
-    /// ein Speicherleck mit fremdgesteuertem Schluessel: wer beliebige
-    /// Subject-Namen erzeugen kann, laesst das Woerterbuch wachsen.
+    /// Upper bound on tracked subjects. The key is caller-controlled, so an
+    /// unbounded table would be a memory leak.
     public var maxTrackedSubjects: Int
 
     public init(enabled: Bool = false,
@@ -59,38 +40,34 @@ public struct RateLimitPolicy: Sendable, Equatable {
     }
 
     public static let standard = RateLimitPolicy()
-    /// Eingeschaltet mit den Standardwerten.
+    /// Enabled with the default values.
     public static let on = RateLimitPolicy(enabled: true)
 
-    /// Nachgefuellte Anfragen je Sekunde.
     var refillPerSecond: Double {
         guard interval > 0 else { return 0 }
         return Double(requestsPerInterval) / interval
     }
 }
 
-/// Was der Guard entscheidet.
 public enum RateVerdict: Sendable, Equatable {
     case allowed
-    /// Abgewiesen. `retryAfter` ist die Wartezeit bis zum naechsten Token —
-    /// eine gerechnete Zahl, keine geratene Konstante, damit ein gutwilliger
-    /// Client nicht blind pollt.
+    /// `retryAfter` is the wait in seconds, normally the time until the next
+    /// token at the refill rate.
     case limited(retryAfter: TimeInterval)
 }
 
-/// Token-Eimer je Aufrufer.
+/// Token bucket per caller.
 public actor RateGuard {
 
-    /// Ein Eimer. `tokens` ist fraktional, damit die Nachfuellung nicht auf
-    /// ganze Anfragen rundet — sonst bekaeme ein knapp unter der Rate
-    /// liegender Client nie wieder ein Token.
+    /// `tokens` is fractional: with whole tokens a client just below the
+    /// rate would never regain one.
     private struct Bucket {
         var tokens: Double
         var updatedAt: Date
     }
 
-    /// `nonisolated`, weil unveraenderlich — der Aufrufer liest `enabled`,
-    /// ohne den Actor zu betreten.
+    /// `nonisolated` because it is immutable: callers read `enabled` without
+    /// entering the actor.
     public nonisolated let policy: RateLimitPolicy
     private var buckets: [String: Bucket] = [:]
 
@@ -100,21 +77,20 @@ public actor RateGuard {
 
     public func count() -> Int { buckets.count }
 
-    /// Schluessel eines Aufrufers. Mandant davor, weil zwei Mandanten
-    /// dasselbe Subject vergeben duerfen.
+    /// Bucket key of a caller. Includes the tenant because two tenants may
+    /// assign the same subject.
     public static func key(for principal: Principal) -> String {
         "\(principal.tenant ?? "-")|\(principal.subject)"
     }
 
-    /// Darf diese Anfrage laufen? Ein `.allowed` VERBRAUCHT ein Token —
-    /// die Methode ist bewusst keine Abfrage, sondern die Buchung selbst.
+    /// Decides whether this request may run. `.allowed` consumes a token:
+    /// this is the booking itself, not a query.
     public func admit(_ principal: Principal, now: Date = Date()) -> RateVerdict {
         guard policy.enabled else { return .allowed }
         let id = Self.key(for: principal)
         let capacity = Double(max(policy.burst, 1))
 
         var bucket = buckets[id] ?? Bucket(tokens: capacity, updatedAt: now)
-        // Nachfuellen fuer die verstrichene Zeit, gedeckelt auf die Kapazitaet.
         let elapsed = max(0, now.timeIntervalSince(bucket.updatedAt))
         bucket.tokens = min(capacity, bucket.tokens + elapsed * policy.refillPerSecond)
         bucket.updatedAt = now
@@ -124,8 +100,8 @@ public actor RateGuard {
             return .limited(retryAfter: retryAfter(missing: 1 - bucket.tokens))
         }
 
-        // Neuer Aufrufer und die Buchhaltung ist voll: erst aufraeumen, und
-        // wenn das nichts bringt, abweisen — siehe `makeRoom`.
+        // New caller while the table is full: evict first and reject if that
+        // frees nothing (see `makeRoom`).
         if buckets[id] == nil, buckets.count >= policy.maxTrackedSubjects, !makeRoom(capacity: capacity) {
             return .limited(retryAfter: policy.interval)
         }
@@ -135,26 +111,20 @@ public actor RateGuard {
         return .allowed
     }
 
-    /// Vergisst einen Aufrufer (Test- und Betriebshilfe).
+    /// Forgets a caller (for tests and operations).
     public func forget(_ principal: Principal) {
         buckets.removeValue(forKey: Self.key(for: principal))
     }
 
     public func removeAll() { buckets.removeAll() }
 
-    /// Schafft Platz, ohne ein Schlupfloch zu oeffnen.
+    /// Evicts full buckets only. A full bucket carries the same information
+    /// as no bucket, while a partly used one is the memory of the throttling:
+    /// evicting it would let a caller flood the table with subject names
+    /// until its own bucket comes back full.
     ///
-    /// Verdraengt wird ausschliesslich, was VOLL ist. Ein voller Eimer ist
-    /// informationsgleich mit gar keinem Eimer — sein Besitzer hat sein
-    /// Kontingent nicht angetastet, ihn zu vergessen aendert keine
-    /// Entscheidung. Ein angebrochener Eimer dagegen IST das Gedaechtnis der
-    /// Drosselung; wer ihn verdraengt, baut die Umgehung ein: genug fremde
-    /// Subject-Namen erzeugen, bis der eigene Eimer hinausfliegt und voll
-    /// zurueckkommt.
-    ///
-    /// Bleibt danach kein Platz, sind alle beobachteten Aufrufer gerade
-    /// gedrosselt. Dann wird abgewiesen statt zugelassen: unter genau dieser
-    /// Last ist Fail-closed die einzige Richtung, die noch schuetzt.
+    /// Returns `false` if nothing can be evicted; the new caller is then
+    /// rejected (fail closed).
     private func makeRoom(capacity: Double) -> Bool {
         let full = buckets.filter { $0.value.tokens >= capacity }.map(\.key)
         guard !full.isEmpty else { return false }
@@ -165,24 +135,21 @@ public actor RateGuard {
     private func retryAfter(missing tokens: Double) -> TimeInterval {
         let rate = policy.refillPerSecond
         guard rate > 0 else { return policy.interval }
-        // Aufgerundet auf ganze Sekunden: `Retry-After` traegt in HTTP keine
-        // Bruchteile, und abrunden hiesse den Client in eine erneute Absage
-        // zu schicken.
+        // Rounded up to whole seconds: `Retry-After` carries no fractions in
+        // HTTP, and rounding down would send the client into another rejection.
         return max(1, (tokens / rate).rounded(.up))
     }
 
-    // MARK: - Stabile Regel-ID
+    // MARK: - Stable rule ID
     //
-    // Reiht sich in die GW-Familie ein: das sind die Guards, die nicht auf
-    // Inhalt schauen, sondern auf die Form der Anfrage. Aendern bricht
-    // Suppressions und SIEM-Regeln.
+    // Part of the GW family: guards that look at the shape of a request, not
+    // at its content. Changing the ID breaks suppressions and SIEM rules.
 
     public static let ruleRateLimited: RuleID = "GW-004"
 
-    /// Befund fuer die abgewiesene Anfrage. Gewicht 1.0 — der Guard bewertet
-    /// kein Risiko, er hat entschieden. Der Befund existiert, damit die
-    /// Absage denselben payload-freien Audit-Weg nimmt wie jede andere: eine
-    /// Drosselung, die im Log fehlt, ist als Angriffsspur unsichtbar.
+    /// Finding for the rejected request, so that throttling takes the same
+    /// payload-free audit path as every other rejection. Weight 1.0: the
+    /// guard decides, it does not score a risk.
     public static func finding(retryAfter: TimeInterval) -> Finding {
         Finding(ruleID: ruleRateLimited, category: .anomaly, severity: .medium, weight: 1.0,
                 message: "rate limit exceeded, retry after \(Int(retryAfter))s")

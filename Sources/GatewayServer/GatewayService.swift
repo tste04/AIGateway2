@@ -6,33 +6,29 @@ import Dispatch
 import GatewayCore
 import InputFirewall
 
-// MARK: - Der Dienst
+// MARK: - Service
 //
-// Verbindet Server, Pipeline, Adapter und Weg nach oben. Der Client spricht
-// einen der drei Dialekte; das Gateway prueft, maskiert, reicht an den
-// konfigurierten Provider weiter und uebersetzt die Antwort in den Dialekt
-// zurueck, in dem gefragt wurde.
+// Connects server, pipeline, adapters and upstream. The client speaks one of
+// three dialects. The gateway scans and masks the request, forwards it to the
+// configured provider and answers in the dialect of the request.
 
 public struct GatewayConfiguration: Sendable {
     public var port: UInt16
-    /// Default an: TLS-Terminierung ist Betreibersache (siehe DECISIONS).
+    /// On by default. TLS termination is left to the operator.
     public var loopbackOnly: Bool
     public var upstream: ProviderKind
     public var upstreamBaseURL: URL
     public var apiKey: String?
     public var maxBodyBytes: Int
-    /// Regel-IDs im 403 und Upstream-Detail im 502 mitsenden. Default AUS:
-    /// beides sind Informationslecks an den Aufrufer (Tuning-Orakel bzw.
-    /// fremder Fehlerkoerper). Betreiber korrelieren stattdessen ueber die
-    /// `correlation_id` mit dem Audit-Log.
+    /// Adds rule IDs to the 403, the rejection reason to the 401 and the
+    /// upstream detail to the 502. Off by default because these leak
+    /// information to the caller. Operators correlate through `correlation_id`
+    /// and the audit log.
     public var debugErrorDetails: Bool
-    /// Betriebsgrenzen des HTTP-Servers, an die Last anpassbar. Ihre
-    /// Begruendung steht in `HTTPServer`; hier sind sie nur durchgereicht,
-    /// damit ein Betreiber sie ohne Neucompilat setzen kann.
+    /// Operating limits of the HTTP server (see `HTTPServer`).
     public var readTimeoutSeconds: Int
     public var maxConcurrentConnections: Int
-    /// Zeitlimit fuer den Upstream-Aufruf. Nur im Proxy-Betrieb wirksam (der
-    /// bequeme Konstruktor baut daraus den `UpstreamClient`).
+    /// Timeout of the upstream call in seconds. Proxy mode only.
     public var upstreamTimeoutSeconds: TimeInterval
 
     public init(port: UInt16 = 8080, loopbackOnly: Bool = true,
@@ -62,15 +58,13 @@ public final class GatewayService: @unchecked Sendable {
     private let pipeline: GatewayPipeline
     private let downstream: Downstream
     private let principals: PrincipalResolver
-    /// Steht VOR der Pipeline: die Arbeit ist die Kosten, also muss der Deckel
-    /// greifen, bevor sie anfaellt. Ohne Guard laeuft alles wie bisher.
+    /// Runs before the pipeline, so a rejected request costs no scanning.
     private let rateGuard: RateGuard?
     private let onAudit: (@Sendable (AuditEvent) -> Void)?
     private let onCompletion: (@Sendable (CompletionEvent) -> Void)?
     private var server: HTTPServer?
 
-    /// Betriebsart „Proxy": das Ziel ist der in der Konfiguration genannte
-    /// Provider.
+    /// Proxy mode: the target is the configured provider.
     public convenience init(configuration: GatewayConfiguration,
                            pipeline: GatewayPipeline,
                            client: UpstreamClient? = nil,
@@ -78,8 +72,7 @@ public final class GatewayService: @unchecked Sendable {
                            rateGuard: RateGuard? = nil,
                            onAudit: (@Sendable (AuditEvent) -> Void)? = nil,
                            onCompletion: (@Sendable (CompletionEvent) -> Void)? = nil) {
-        // Ohne uebergebenen Client einen mit dem konfigurierten Upstream-Timeout
-        // bauen — sonst bliebe `upstreamTimeoutSeconds` wirkungslos.
+        // Without an injected client, build one with the configured timeout.
         self.init(configuration: configuration,
                   pipeline: pipeline,
                   downstream: ProviderDownstream(
@@ -93,13 +86,12 @@ public final class GatewayService: @unchecked Sendable {
                   onCompletion: onCompletion)
     }
 
-    /// Betriebsart „Stufe": das Ziel wird gesetzt. `configuration.upstream` und
-    /// `upstreamBaseURL` bleiben dann ungenutzt.
+    /// Stage mode: the target is passed in. `configuration.upstream` and
+    /// `upstreamBaseURL` are unused.
     ///
-    /// - Parameter principals: stellt die Identitaet des Aufrufers fest.
-    ///   Default ist `AnonymousPrincipalResolver` — Identitaets-Header werden
-    ///   dann IGNORIERT, nicht geglaubt. Mandanten-Trennung (und damit ein
-    ///   partitionierter Cache) verlangt einen echten Resolver.
+    /// - Parameter principals: Resolves the caller. The default
+    ///   `AnonymousPrincipalResolver` ignores identity headers. Tenant
+    ///   separation and a partitioned cache require a real resolver.
     public init(configuration: GatewayConfiguration,
                 pipeline: GatewayPipeline,
                 downstream: Downstream,
@@ -129,12 +121,10 @@ public final class GatewayService: @unchecked Sendable {
         try server.start()
     }
 
-    /// Geordneter Stopp: kein Zulauf mehr, laufende Anfragen zu Ende.
+    /// Graceful shutdown: accepts nothing new and lets in-flight requests finish.
     ///
-    /// - Returns: `true`, wenn beim Ende nichts mehr lief. `false` heisst, dass
-    ///   die Frist abgelaufen ist, bevor alle Anfragen fertig waren — der
-    ///   Aufrufer soll das melden koennen, statt einen sauberen Stopp zu
-    ///   behaupten.
+    /// - Returns: `false` if the drain timeout expired with requests still
+    ///   running, so the caller can report an unclean stop.
     @discardableResult
     public func stop(drainSeconds: TimeInterval = 0) -> Bool {
         let drained = server?.stop(drainSeconds: drainSeconds) ?? true
@@ -142,21 +132,14 @@ public final class GatewayService: @unchecked Sendable {
         return drained
     }
 
-    // MARK: - Bearbeitung
+    // MARK: - Request handling
 
-    // `internal` statt `private`: die Integrationstests fahren den kompletten
-    // Pfad Firewall -> Downstream -> De-Maskierung ueber diese Methode, mit
-    // einem aufzeichnenden `HTTPResponder` statt eines Sockets.
-    //
-    // Die Methode ist die Abfolge, die Schritte sind benannt. Jeder Schritt,
-    // der antwortet, beendet die Bearbeitung — sichtbar am fruehen `return`.
+    // `internal` so that integration tests can drive the full path with a
+    // recording `HTTPResponder`. Every step that responds returns early.
     func handle(_ request: HTTPRequest, _ client: any HTTPResponder) async {
-        // Die Korrelations-ID entsteht HIER, nicht erst in der Pipeline: der
-        // dekorierte Responder stempelt sie als Header auf jede Antwort dieses
-        // Aufrufs — auch auf 400/404/429, die vor der Firewall fallen. Ein
-        // Client-Report mit diesem Header ist damit im Audit-Log auffindbar,
-        // ohne dass der Fehlerkoerper geparst werden muss; bei Stroemen ist der
-        // Header sogar der einzige Traeger, denn deren Fehler sind kein JSON.
+        // Created here so that the responder stamps the ID on every response,
+        // including the 400/404/429 sent before the firewall. For streams the
+        // header is the only carrier, because stream errors are not JSON.
         let correlationID = UUID().uuidString
         let connection = CorrelatedResponder(client, correlationID: correlationID)
         if request.path.hasPrefix("/v1/session/") {
@@ -190,20 +173,16 @@ public final class GatewayService: @unchecked Sendable {
             await relay(handoff, forward: forward, inbound: inbound,
                         outcome: outcome, connection: connection)
         }
-        // Die Klammer schliesst hier NUR im Alleinbetrieb: die Antwort ist
-        // raus (oder gescheitert), die Zuordnung wird nicht mehr gebraucht.
-        // Im Stufenbetrieb dagegen arbeitet die naechste Box Minuten bis
-        // Stunden weiter (Agent Loop, menschliche Freigabe) und holt die
-        // Rueckuebersetzung spaeter ueber den Rueckweg (/v1/session/...);
-        // dort schliessen der ausdrueckliche Abschluss oder die Frist.
-        // Ohne konfigurierten Speicher ist beides ein Leerlauf.
+        // Proxy mode closes the masking round trip here. In stage mode the next
+        // stage fetches the mapping later through the return endpoints
+        // (`/v1/session/*`), and an explicit close or the TTL ends it.
         if !(downstream is StageDownstream) {
             await closeSession(handoff)
         }
     }
 
-    /// Weg und Dialekt der Anfrage. `nil` = bereits beantwortet (Healthcheck,
-    /// unbekannte Route, unlesbarer Rumpf).
+    /// Resolves route and dialect. `nil` means the request has already been
+    /// answered (health check, unknown route, unreadable body).
     private func route(_ request: HTTPRequest,
                        _ connection: any HTTPResponder) -> (ProviderAdapter, ChatRequest)? {
         if request.path == "/healthz" {
@@ -222,11 +201,9 @@ public final class GatewayService: @unchecked Sendable {
         }
     }
 
-    /// Identitaet kommt von der Identity-Stufe davor — aber sie wird nicht
-    /// blind geglaubt. Der Resolver entscheidet; sein Default ignoriert
-    /// Behauptungen, statt ihnen zu folgen. Das ist die Vorbedingung fuer den
-    /// partitionierten Cache: `cachePartition` entsteht aus Mandant und
-    /// Scopes, und ein frei waehlbarer Mandant waere ein Zugriffs-Bypass.
+    /// Resolves the caller. Identity claims are not trusted blindly: the
+    /// resolver decides. `cachePartition` derives from tenant and scopes, so a
+    /// freely chosen tenant would be an access bypass.
     private func resolvePrincipal(_ request: HTTPRequest,
                                   _ connection: any HTTPResponder) -> Principal? {
         switch principals.resolve(request) {
@@ -242,11 +219,9 @@ public final class GatewayService: @unchecked Sendable {
         }
     }
 
-    /// Der Rate-Deckel greift HIER: nach der Identitaet (vorher gibt es
-    /// niemanden zu deckeln) und vor der Firewall (die Arbeit ist die Kosten).
-    /// Die Absage geht denselben payload-freien Audit-Weg wie jede andere
-    /// Entscheidung — eine Drosselung, die im Log fehlt, ist als Angriffsspur
-    /// unsichtbar.
+    /// Applies the rate limit: after identity (before that there is no one to
+    /// limit) and before the firewall stages (scanning is the cost). Rejections
+    /// are audited like any other decision, so throttling shows up in the log.
     private func admitted(_ principal: Principal, model: String, correlationID: String,
                           _ connection: any HTTPResponder) async -> Bool {
         guard let rateGuard,
@@ -260,20 +235,15 @@ public final class GatewayService: @unchecked Sendable {
             "error": "rate limit exceeded",
             "correlation_id": correlationID,
         ], options: [.sortedKeys])) ?? Data()
-        // 429 statt 403: die Anfrage war nicht verboten, nur zu frueh. Der
-        // Unterschied ist fuer den Client handlungsleitend — auf 403 hoert
-        // ein vernuenftiger Client auf, auf 429 wartet er.
+        // 429 rather than 403: clients retry after a 429 and give up on a 403.
         connection.respond(status: 429, contentType: "application/json",
                            body: body,
                            extraHeaders: ["Retry-After": "\(Int(retryAfter))"])
         return false
     }
 
-    /// Die Block-Antwort der Firewall. Die getroffenen Regel-IDs stehen NICHT
-    /// in der Standard-Antwort: sie sind ein Tuning-Orakel — ein Angreifer
-    /// erfaehrt regelgenau, was angeschlagen hat, und variiert dagegen.
-    /// Betreiber korrelieren ueber die correlation_id mit dem Audit-Log; wer
-    /// die IDs im Fehler sehen will (Entwicklung), setzt `debugErrorDetails`.
+    /// Sends the block response. Rule IDs are included only with
+    /// `debugErrorDetails`: they would tell an attacker which rule fired.
     private func refuse(_ outcome: GatewayPipeline.Outcome, _ connection: any HTTPResponder) {
         var payload: [String: Any] = [
             "error": "blocked by input firewall",
@@ -285,14 +255,11 @@ public final class GatewayService: @unchecked Sendable {
         connection.respond(status: 403, json: payload)
     }
 
-    /// Cache-Treffer: der Weg nach oben entfaellt.
+    /// Serves a cache hit without an upstream call.
     ///
-    /// Die Antwort liegt MASKIERT im Cache und wird mit der Session DIESER
-    /// Anfrage aufgeloest. Deshalb sieht jeder Aufrufer seine eigenen
-    /// Klardaten und nie die des Vorgaengers — dieselbe Partition teilt sich
-    /// einen Vault, also steht derselbe Platzhalter bei beiden fuer denselben
-    /// Wert. Kennt die Session einen Platzhalter nicht, bleibt er stehen:
-    /// sichtbar falsch statt still falsch aufgeloest.
+    /// The cached response is masked and gets unmasked with the session of this
+    /// request, so each caller sees only their own original values. An unknown
+    /// placeholder stays in place rather than being resolved wrongly.
     private func serveFromCache(_ cached: ChatResponse, handoff: GatewayHandoff,
                                 forward: ChatRequest, inbound: ProviderAdapter,
                                 session: MaskingSession, connection: any HTTPResponder) {
@@ -305,9 +272,9 @@ public final class GatewayService: @unchecked Sendable {
                        streamed: forward.stream, status: 200, cacheHit: true)
     }
 
-    /// Der Weg nach oben, einmalig oder als Strom, samt Fehlerpfad und
-    /// Cache-Ablage. Gemessen wird nur er — die Zeiten der Firewall stehen
-    /// als `StageTiming` im Audit-Eintrag.
+    /// The upstream call, one-shot or streamed, with error path and cache
+    /// storage. Only the upstream time is measured here; the firewall timings
+    /// are in the audit event.
     private func relay(_ handoff: GatewayHandoff, forward: ChatRequest,
                        inbound: ProviderAdapter, outcome: GatewayPipeline.Outcome,
                        connection: any HTTPResponder) async {
@@ -321,8 +288,8 @@ public final class GatewayService: @unchecked Sendable {
                 facts = try await relayOnce(handoff, inbound: inbound,
                                             session: outcome.session, connection: connection)
             }
-            // Ablegen, was der Provider geliefert hat — im MASKIERTEN Stand,
-            // nicht in dem, den der Client gesehen hat.
+            // Cache the masked form the provider delivered, not what the client
+            // saw.
             if let ticket = outcome.cacheTicket {
                 await pipeline.store(ticket, maskedResponse: ChatResponse(
                     model: facts.model, content: facts.maskedContent, usage: facts.usage))
@@ -331,13 +298,9 @@ public final class GatewayService: @unchecked Sendable {
                            since: upstreamStart, streamed: forward.stream, status: 200)
         } catch {
             if forward.stream {
-                // Der Strom hat begonnen (`beginStream` ist der erste Schritt von
-                // `relayStream`) — ein 502 ist nicht mehr moeglich, `respond`
-                // liefe in den Streaming-Riegel und taete NICHTS. Ein stummer
-                // Abbruch saehe fuer den Client wie eine vollstaendige Antwort
-                // aus. Stattdessen: Fehler-Ereignis im Dialekt des Clients,
-                // dann Ende — und bewusst KEIN Terminator danach, der wuerde
-                // regulaeren Abschluss signalisieren.
+                // The stream has started, so a 502 is no longer possible. Send an
+                // error event in the client's dialect and end without a
+                // terminator, which would signal regular completion.
                 connection.writeChunk(Self.frame(
                     inbound.encodeStreamError("upstream failure"), as: inbound.framing))
                 connection.endStream()
@@ -346,13 +309,11 @@ public final class GatewayService: @unchecked Sendable {
                     "error": "upstream failure",
                     "correlation_id": handoff.correlationID,
                 ]
-                // Das Upstream-Detail kann dessen Fehlerkoerper enthalten —
-                // nicht ungefragt an den Client reichen.
+                // The upstream detail can contain the provider's error body.
                 if configuration.debugErrorDetails { payload["detail"] = "\(error)" }
                 connection.respond(status: 502, json: payload)
             }
-            // Auch der Fehlschlag ist eine Kostenzeile: er hat Zeit gekostet und
-            // je nach Abbruchzeitpunkt beim Provider auch Tokens.
+            // Failures are reported too: they cost time and possibly tokens.
             emitCompletion(handoff, model: forward.model, usage: nil,
                            since: upstreamStart, streamed: forward.stream, status: 502)
         }
@@ -363,15 +324,14 @@ public final class GatewayService: @unchecked Sendable {
                                     partition: handoff.principal.cachePartition)
     }
 
-    // MARK: - Rueckweg der Stufen-Variante
+    // MARK: - Return endpoints (/v1/session/*)
     //
-    // Die naechste Box (Output Guardrails, Freigabe) bringt den fertigen Text
-    // zurueck und bekommt die Klardaten — der letzte Schritt der Kette. Der
-    // Zugriff laeuft ueber denselben PrincipalResolver wie der Hinweg und ist
-    // damit an die Partition gebunden: eine fremde correlationID zu kennen
-    // reicht nicht. Fehlt die Zuordnung (abgelaufen, geschlossen, fremde
-    // Partition), geht der Text MIT Platzhaltern zurueck und `restored` sagt
-    // es — nicht raten, nicht aus dem globalen Vault aufloesen.
+    // The next stage (output guardrails, approval) hands back the finished text
+    // and receives the original values. Access uses the same `PrincipalResolver`
+    // as the request path and is bound to the partition, so knowing a
+    // correlation ID is not enough. If the mapping is missing, the text comes
+    // back with placeholders and `restored` is false. Nothing is resolved from
+    // the global vault.
     private func handleSessionReturn(_ request: HTTPRequest,
                                      _ connection: any HTTPResponder) async {
         guard request.method == "POST" else {
@@ -397,9 +357,8 @@ public final class GatewayService: @unchecked Sendable {
             let session = await pipeline.session(correlationID: correlationID,
                                                  partition: partition)
             let text = (session ?? .empty).unmask(content)
-            // De-Maskierung ist der letzte Schritt: die Zuordnung schliesst,
-            // ausser der Aufrufer sagt ausdruecklich, dass er sie noch braucht
-            // (etwa fuer eine Vorschau vor der Freigabe).
+            // Unmasking is the last step: close the mapping unless the caller
+            // keeps it (for example for a preview before approval).
             if session != nil, (body["keep"] as? Bool) != true {
                 await pipeline.closeSession(correlationID: correlationID,
                                             partition: partition)
@@ -409,18 +368,14 @@ public final class GatewayService: @unchecked Sendable {
                 "restored": session != nil,
             ])
         case "/v1/session/extend":
-            // Der Vorgang geht in die menschliche Freigabe: die kurze Frist
-            // wuerde die Zuordnung verlieren, bevor jemand entschieden hat.
-            // Verlaengert wird auf die lange, ausdrueckliche Frist — die
-            // Zwei-Fristen-Festlegung aus DECISIONS.md.
+            // Human approval outlasts the short TTL, so switch to the long one.
             let extended = await pipeline.extendSession(correlationID: correlationID,
                                                         partition: partition)
             connection.respond(status: extended ? 200 : 404, json: [
                 "extended": extended,
             ])
         case "/v1/session/close":
-            // Abgebrochene Freigabe, verworfener Vorgang: die Zuordnung ist
-            // Klartext-PII und faellt sofort, nicht erst mit der Frist.
+            // The mapping is cleartext PII: drop it now rather than at the TTL.
             await pipeline.closeSession(correlationID: correlationID,
                                         partition: partition)
             connection.respond(status: 200, json: ["closed": true])
@@ -429,16 +384,14 @@ public final class GatewayService: @unchecked Sendable {
         }
     }
 
-    /// Was der Rueckweg ueber sich selbst weiss.
+    /// Result of a completed upstream call.
     private struct RelayFacts {
         let model: String
         let usage: TokenUsage?
-        /// Der Antworttext, wie der Provider ihn geliefert hat — also noch mit
-        /// Platzhaltern. Das ist der Stand, der in den Cache gehoert.
+        /// The provider's response text, still with placeholders, as cached.
         let maskedContent: String
     }
 
-    /// Antwortet aus dem Cache, ohne den Provider zu fragen.
     private func respondFromCache(_ cached: ChatResponse, inbound: ProviderAdapter,
                                   session: MaskingSession, streamed: Bool, model: String,
                                   connection: any HTTPResponder) {
@@ -452,10 +405,7 @@ public final class GatewayService: @unchecked Sendable {
             return connection.respond(status: 200, contentType: "application/json",
                                       body: body, extraHeaders: [:])
         }
-        // Der Strom wird nachgebildet: ein Ereignis mit dem ganzen Text, dann
-        // der regulaere Abschluss. Die Antwort liegt vollstaendig vor — sie in
-        // Haeppchen zu zerlegen taeuschte eine Erzeugung vor, die nicht
-        // stattfindet.
+        // Emulate the stream: one event with the full text, then the terminator.
         connection.beginStream(contentType: inbound.framing == .serverSentEvents
                                ? "text/event-stream" : "application/x-ndjson")
         if !text.isEmpty {
@@ -473,12 +423,12 @@ public final class GatewayService: @unchecked Sendable {
                            connection: any HTTPResponder) async throws -> RelayFacts {
         let upstream = try await downstream.send(handoff)
         var response = upstream
-        // Rueckweg: Klardaten wieder einsetzen. `upstream` behaelt den
-        // maskierten Stand fuer den Cache.
+        // Restore the original values. `upstream` keeps the masked form for the
+        // cache.
         response.content = session.unmask(upstream.content)
         connection.respond(status: 200, contentType: "application/json",
                            body: try inbound.encodeResponse(response), extraHeaders: [:])
-        // Meldet der Provider kein Modell zurueck, gilt das angefragte.
+        // Fall back to the requested model if the provider reports none.
         return RelayFacts(model: response.model.isEmpty ? handoff.request.model : response.model,
                           usage: response.usage,
                           maskedContent: upstream.content)
@@ -492,8 +442,8 @@ public final class GatewayService: @unchecked Sendable {
         connection.beginStream(contentType: inbound.framing == .serverSentEvents
                                ? "text/event-stream" : "application/x-ndjson")
 
-        // De-Maskierung muss ueber Chunk-Grenzen puffern. Der Rueckruf kommt aus
-        // einem Hintergrund-Thread, deshalb gekapselt und gesperrt.
+        // Unmasking buffers across chunk boundaries. The callback runs on a
+        // background thread, hence the locked state.
         let state = RewriteState(session: session)
 
         let usage = try await downstream.stream(handoff) { delta in
@@ -503,7 +453,7 @@ public final class GatewayService: @unchecked Sendable {
                                              as: inbound.framing))
         }
 
-        // Rest freigeben — nach dem Strom kann kein Platzhalter mehr wachsen.
+        // Flush the remainder: no placeholder can still be growing.
         let tail = state.flush()
         if !tail.isEmpty {
             connection.writeChunk(Self.frame(inbound.encodeStreamDelta(tail, model: model),
@@ -516,7 +466,7 @@ public final class GatewayService: @unchecked Sendable {
         return RelayFacts(model: model, usage: usage, maskedContent: state.maskedText())
     }
 
-    // MARK: - Abschluss melden
+    // MARK: - Completion reporting
 
     private func emitCompletion(_ handoff: GatewayHandoff, model: String,
                                 usage: TokenUsage?, since start: UInt64,
@@ -541,14 +491,12 @@ public final class GatewayService: @unchecked Sendable {
     }
 }
 
-/// Gekapselter De-Maskierungs-Puffer. `StreamRewriter` ist ein mutierender
-/// Wert und wird aus dem Hintergrund-Thread des Stroms bedient — deshalb
-/// gesperrt.
+/// Locked unmasking buffer. `StreamRewriter` is a mutating value and is driven
+/// from the stream's background thread.
 private final class RewriteState: @unchecked Sendable {
     private var rewriter: StreamRewriter
-    /// Der Strom im maskierten Originalstand — das, was in den Cache gehoert.
-    /// Muss hier mitlaufen: nach der De-Maskierung ist der Platzhalter-Stand
-    /// nicht mehr rekonstruierbar.
+    /// The masked stream text for the cache. It cannot be reconstructed after
+    /// unmasking.
     private var masked = ""
     private let lock = NSLock()
 
@@ -573,12 +521,11 @@ private final class RewriteState: @unchecked Sendable {
     }
 }
 
-/// Stempelt die Korrelations-ID als `X-Correlation-ID` auf jede Antwort eines
-/// Aufrufs. Als Dekorator statt an jeder Antwortstelle einzeln: die Stellen
-/// sind verstreut (Route, Identitaet, Rate-Deckel, Firewall, Cache, Relay),
-/// und eine vergessene waere genau die, deren Report sich nicht zuordnen
-/// laesst. Der Header traegt dieselbe ID wie `AuditEvent` und
-/// `CompletionEvent` — der Rueckweg vom Client-Report ins Log.
+/// Stamps the correlation ID as `X-Correlation-ID` on every response of a call.
+///
+/// A decorator, because the response sites are scattered and none may be
+/// missed. The ID is the one in `AuditEvent` and `CompletionEvent`, which
+/// links a client report to the log.
 final class CorrelatedResponder: HTTPResponder, @unchecked Sendable {
     static let headerName = "X-Correlation-ID"
 

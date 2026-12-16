@@ -4,33 +4,32 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Provider-Naht
+// MARK: - Provider adapters
 //
-// Ein Adapter uebersetzt zwischen dem kanonischen Modell und genau einem
-// Provider-Dialekt — in BEIDE Richtungen. Damit kann ein Client im
-// OpenAI-Dialekt sprechen, waehrend das Gateway nach Anthropic weiterreicht,
-// oder umgekehrt.
+// An adapter translates between the canonical model and one provider dialect,
+// in both directions, so a client can speak the OpenAI dialect while the
+// gateway forwards to Anthropic.
 //
-// JSON wird bewusst ueber `JSONSerialization` verarbeitet statt ueber je ein
-// Codable-Modell pro Provider: die Formate sind unregelmaessig (Anthropic
-// erlaubt String ODER Array als content, Ollama liefert NDJSON statt SSE), und
-// tolerantes Lesen ist hier mehr wert als strenge Typisierung.
+// JSON goes through `JSONSerialization` rather than Codable models: the
+// formats are irregular (Anthropic content is a string or an array, Ollama
+// streams NDJSON instead of SSE) and tolerant reading matters more than
+// strict typing.
 
 public enum ProviderKind: String, Sendable, Codable, CaseIterable {
     case openai, anthropic, ollama
 }
 
-/// Rahmung des Antwortstroms — nicht jeder Provider spricht SSE.
+/// Framing of the response stream.
 public enum StreamFraming: Sendable, Equatable {
-    /// `data: {...}` je Ereignis, Abschluss mit `data: [DONE]`.
+    /// `data: {...}` per event (OpenAI ends the stream with `data: [DONE]`).
     case serverSentEvents
-    /// Eine JSON-Zeile je Ereignis (Ollama).
+    /// One JSON line per event (Ollama).
     case newlineDelimitedJSON
 }
 
 public protocol ProviderAdapter: Sendable {
     var kind: ProviderKind { get }
-    /// Eingehende Route, unter der dieser Dialekt bedient wird.
+    /// Inbound route that serves this dialect.
     var inboundPath: String { get }
     var framing: StreamFraming { get }
 
@@ -42,55 +41,43 @@ public protocol ProviderAdapter: Sendable {
     func decodeResponse(_ data: Data) throws -> ChatResponse
     func encodeResponse(_ response: ChatResponse) throws -> Data
 
-    /// Zieht den Text-Zuwachs aus einer Ereignis-Nutzlast. `nil` = kein Text
-    /// (Steuer-Ereignis, Abschluss, Heartbeat).
+    /// Extracts the text delta from an event payload, or `nil` if the event
+    /// carries no text (control event, terminator, heartbeat).
     func streamDelta(fromEventPayload payload: String) -> String?
-    /// Baut eine Ereignis-Nutzlast fuer den ausgehenden Strom.
+    /// Builds an event payload for the outgoing stream.
     func encodeStreamDelta(_ text: String, model: String) -> String
-    /// Abschluss-Nutzlast des ausgehenden Stroms, falls der Dialekt eine kennt.
+    /// Terminator payload of the outgoing stream, if the dialect has one.
     func streamTerminator(model: String) -> String?
 
-    /// Zieht gemeldeten Token-Verbrauch aus einer Ereignis-Nutzlast.
-    ///
-    /// Getrennt von `streamDelta`, weil beides in verschiedenen Ereignissen
-    /// steht: Text kommt laufend, der Verbrauch erst am Ende — bei Anthropic
-    /// sogar auf zwei Ereignisse verteilt. Teilmeldungen sind erlaubt, der
-    /// Aufrufer vereinigt sie ueber `TokenUsage.merging`.
+    /// Extracts reported token usage from an event payload. Partial reports
+    /// are allowed (Anthropic splits usage across two events). The caller
+    /// combines them with `TokenUsage.merging`.
     func streamUsage(fromEventPayload payload: String) -> TokenUsage?
 
-    /// Baut ein Fehler-Ereignis fuer den AUSGEHENDEN Strom.
-    ///
-    /// Noetig, weil ein Upstream-Fehler nach `beginStream` nicht mehr als
-    /// HTTP-Status ausdrueckbar ist — der Client muss den Fehler im Strom
-    /// selbst erfahren, sonst sieht ein Abbruch wie eine vollstaendige
-    /// Antwort aus.
+    /// Builds an error event for the outgoing stream. After `beginStream` an
+    /// upstream error cannot become an HTTP status, and without an event an
+    /// abort would look like a complete response.
     func encodeStreamError(_ message: String) -> String
 
-    /// Erkennt ein FEHLER-Ereignis im EINGEHENDEN Upstream-Strom.
-    ///
-    /// Ein Provider kann auf eine Stream-Anfrage mit HTTP 200 antworten und den
-    /// Fehler dann als In-Band-Ereignis schicken (`{"error": …}`). Ohne diese
-    /// Erkennung liefe der Strom leer aus und der Abbruch saehe fuer den Client
-    /// wie eine vollstaendige Antwort aus — samt falschem `status: 200` im
-    /// Audit. `nil` = kein Fehler in dieser Nutzlast.
+    /// Detects an error event in the incoming upstream stream, or returns `nil`.
+    /// A provider can answer with HTTP 200 and report the error in-band
+    /// (`{"error": ...}`), which would otherwise pass as a complete response.
     func streamFailure(fromEventPayload payload: String) -> GatewayServerError?
 }
 
 public extension ProviderAdapter {
-    /// Nicht jeder Dialekt meldet Verbrauch im Strom. Wer nichts meldet,
-    /// liefert `nil` — geschaetzt wird nie.
+    /// Default for dialects that report no usage in the stream. Usage is never
+    /// estimated.
     func streamUsage(fromEventPayload payload: String) -> TokenUsage? { nil }
 
-    /// Generische Form fuer Dialekte ohne eigenes Fehlerformat.
+    /// Generic form for dialects without an error format of their own.
     func encodeStreamError(_ message: String) -> String {
         JSONHelper.compactJSONLine(["error": message])
     }
 
-    /// Deckt alle drei mitgelieferten Dialekte ab: OpenAI und Anthropic tragen
-    /// den Fehler als Objekt (`{"error":{"message":…}}` bzw.
-    /// `{"type":"error","error":{"message":…}}`), Ollama als String
-    /// (`{"error":"…"}`). Der HTTP-Status ist hier nicht bekannt (die Antwort
-    /// WAR 200), deshalb `status: 0`; der Antwortpfad macht daraus einen 502.
+    /// Covers the three built-in dialects: OpenAI and Anthropic send the error
+    /// as an object, Ollama as a string. The HTTP status was 200, hence
+    /// `status: 0`. The response path turns it into a 502.
     func streamFailure(fromEventPayload payload: String) -> GatewayServerError? {
         guard let data = payload.data(using: .utf8),
               let dict = try? JSONHelper.object(data) else { return nil }
@@ -104,7 +91,7 @@ public extension ProviderAdapter {
     }
 }
 
-// MARK: - Hilfen
+// MARK: - Helpers
 
 enum JSONHelper {
     static func object(_ data: Data) throws -> [String: Any] {
@@ -115,12 +102,10 @@ enum JSONHelper {
         return dict
     }
 
-    /// Fail-closed statt still veraendern: Felder, deren Verlust die Semantik
-    /// der Anfrage aendert (Tool-Definitionen, erzwungene Antwortformate),
-    /// werden ABGEWIESEN. Das kanonische Modell traegt sie nicht — ein
-    /// Gateway, das sie kommentarlos entfernt, wuerde aus einem Agent-Request
-    /// einen Chat-Request machen und die Antwort saehe trotzdem gueltig aus.
-    /// Kosmetische Extras (z. B. `user`, `stream_options`) bleiben erlaubt.
+    /// Rejects fields whose loss would change the meaning of the request (tool
+    /// definitions, forced response formats). The canonical model cannot carry
+    /// them, and dropping them silently would turn an agent request into a chat
+    /// request whose response still looks valid.
     static func rejectSemanticFields(_ dict: [String: Any], _ fields: [String]) throws {
         if let present = fields.first(where: { dict[$0] != nil }) {
             throw GatewayServerError.unsupported(
@@ -138,7 +123,7 @@ enum JSONHelper {
                      encoding: .utf8)) as? String ?? "{}"
     }
 
-    /// Anthropic erlaubt `content` als String ODER als Block-Array. Beides lesen.
+    /// Reads `content` as a string or as a block array (Anthropic allows both).
     static func flattenContent(_ value: Any?) -> String {
         if let s = value as? String { return s }
         if let blocks = value as? [[String: Any]] {
@@ -147,30 +132,24 @@ enum JSONHelper {
         return ""
     }
 
-    /// Traegt der Inhalt Bloecke, die `flattenContent` nicht abbildet?
-    ///
-    /// Bilder und andere Binaerbloecke sind genau der Fall: sie verschwaenden
-    /// beim Flachklopfen spurlos. Ein still verworfener Bildanhang ist
-    /// dieselbe Fehlerklasse wie ein still entferntes `tools` — der Aufrufer
-    /// bekaeme eine Antwort auf eine ANDERE Anfrage als die gestellte.
-    /// Bekannte Binaer-Blocktypen der drei Dialekte. Erweitern ist ungefaehrlich
-    /// (fail-closed), Weglassen liesse einen Anhang still verschwinden.
+    /// Known binary block types of the three dialects. Adding a type is safe
+    /// (fail-closed). A missing type lets an attachment vanish silently.
     static let binaryBlockTypes: Set<String> = [
         "image", "image_url", "input_image", "file", "input_file",
         "audio", "input_audio", "document", "video",
     ]
 
-    /// Erkennt Binaerbloecke POSITIV an ihrem Typ oder ihren Containern — nicht
-    /// negativ am fehlenden `text`. Der Unterschied ist der Angriff: ein Block
-    /// mit BEIDEM (`{"type":"image_url","text":"…","image_url":{…}}`) traegt ein
-    /// `text`-Feld und rutschte an einer „hat kein text"-Pruefung vorbei; das
-    /// Binaere wuerde still verworfen, und der Aufrufer bekaeme eine Antwort auf
-    /// eine andere Anfrage als die gestellte.
+    /// Whether the content carries binary blocks, which `flattenContent` would
+    /// drop without a trace.
+    ///
+    /// Detection is by type or container key, not by a missing `text`: a block
+    /// with both `text` and `image_url` would pass a "has no text" check, and
+    /// the caller would get a response to a different request.
     static func carriesNonTextBlocks(_ value: Any?) -> Bool {
         guard let blocks = value as? [[String: Any]] else { return false }
         return blocks.contains { block in
             if let type = block["type"] as? String, binaryBlockTypes.contains(type) { return true }
-            // Auch ohne bekannten `type`: die verraeterischen Container.
+            // Container keys reveal a binary block even without a known `type`.
             return block["image_url"] != nil || block["source"] != nil
                 || block["input_image"] != nil || block["file"] != nil
                 || block["audio"] != nil || block["data"] != nil
@@ -290,8 +269,8 @@ public struct OpenAIAdapter: ProviderAdapter {
 
     public func streamTerminator(model: String) -> String? { "[DONE]" }
 
-    /// OpenAI haengt den Verbrauch an den letzten Chunk (nur mit
-    /// `stream_options.include_usage`); dessen `choices` sind dann leer.
+    /// OpenAI attaches usage to the last chunk (only with
+    /// `stream_options.include_usage`), whose `choices` are then empty.
     public func streamUsage(fromEventPayload payload: String) -> TokenUsage? {
         guard payload != "[DONE]", let data = payload.data(using: .utf8),
               let dict = try? JSONHelper.object(data),
@@ -311,7 +290,7 @@ public struct AnthropicAdapter: ProviderAdapter {
     public let inboundPath = "/v1/messages"
     public let framing = StreamFraming.serverSentEvents
 
-    /// Anthropic verlangt `max_tokens`. Fehlt es, muss das Gateway etwas setzen.
+    /// Anthropic requires `max_tokens`. Used if the request sets none.
     public let defaultMaxTokens: Int
 
     public init(defaultMaxTokens: Int = 4096) {
@@ -325,8 +304,8 @@ public struct AnthropicAdapter: ProviderAdapter {
             throw GatewayServerError.malformedRequest("missing 'model'")
         }
         var messages: [ChatMessage] = []
-        // Anthropic fuehrt die Systemanweisung getrennt — kanonisch wird sie
-        // zur ersten Nachricht, damit die Firewall sie ueberhaupt sieht.
+        // Anthropic sends the system prompt separately. It becomes the first
+        // message so that the firewall sees it.
         let system = JSONHelper.flattenContent(dict["system"])
         if !system.isEmpty { messages.append(ChatMessage(role: .system, content: system)) }
         messages += try JSONHelper.messages(from: dict["messages"])
@@ -413,9 +392,8 @@ public struct AnthropicAdapter: ProviderAdapter {
         JSONHelper.compactJSONLine(["type": "message_stop"])
     }
 
-    /// Anthropic meldet den Verbrauch auf ZWEI Ereignisse verteilt: die Eingabe
-    /// im `message_start`, die Ausgabe im abschliessenden `message_delta`.
-    /// Beides sind Teilmeldungen — der Aufrufer vereinigt sie.
+    /// Anthropic reports input tokens in `message_start` and output tokens in
+    /// the final `message_delta`. Both are partial reports.
     public func streamUsage(fromEventPayload payload: String) -> TokenUsage? {
         guard let data = payload.data(using: .utf8),
               let dict = try? JSONHelper.object(data) else { return nil }
@@ -446,7 +424,7 @@ public struct AnthropicAdapter: ProviderAdapter {
 public struct OllamaAdapter: ProviderAdapter {
     public let kind = ProviderKind.ollama
     public let inboundPath = "/api/chat"
-    /// Ollama sendet zeilengetrenntes JSON, KEIN SSE.
+    /// Ollama sends newline-delimited JSON, not SSE.
     public let framing = StreamFraming.newlineDelimitedJSON
 
     public init() {}
@@ -463,7 +441,8 @@ public struct OllamaAdapter: ProviderAdapter {
         }
         let options = dict["options"] as? [String: Any]
         return ChatRequest(model: model, messages: messages,
-                           stream: dict["stream"] as? Bool ?? true,   // Ollama streamt per Default
+                           // Ollama streams by default.
+                           stream: dict["stream"] as? Bool ?? true,
                            temperature: options?["temperature"] as? Double,
                            maxTokens: options?["num_predict"] as? Int)
     }
@@ -485,8 +464,8 @@ public struct OllamaAdapter: ProviderAdapter {
         base.appendingPathComponent("api/chat")
     }
 
-    /// Lokal, kein Schluessel. Wer Ollama hinter einem Proxy betreibt, ergaenzt
-    /// den Header selbst.
+    /// A local Ollama needs no key. A configured key (Ollama behind a proxy) is
+    /// sent as a bearer token.
     public func authHeaders(apiKey: String?) -> [String: String] {
         guard let apiKey else { return [:] }
         return ["Authorization": "Bearer \(apiKey)"]
@@ -539,7 +518,7 @@ public struct OllamaAdapter: ProviderAdapter {
         JSONHelper.compactJSONLine(["model": model, "done": true])
     }
 
-    /// Ollama meldet den Verbrauch im abschliessenden Objekt (`done: true`).
+    /// Ollama reports usage in the final object (`done: true`).
     public func streamUsage(fromEventPayload payload: String) -> TokenUsage? {
         guard let data = payload.data(using: .utf8),
               let dict = try? JSONHelper.object(data),
@@ -555,7 +534,7 @@ public struct OllamaAdapter: ProviderAdapter {
     }
 }
 
-// MARK: - Registrierung
+// MARK: - Registry
 
 public enum Providers {
     public static let all: [ProviderAdapter] = [
@@ -570,7 +549,7 @@ public enum Providers {
         }
     }
 
-    /// Adapter zu einer eingehenden Route.
+    /// The adapter that serves an inbound route.
     public static func adapter(forPath path: String) -> ProviderAdapter? {
         all.first { $0.inboundPath == path }
     }

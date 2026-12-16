@@ -4,22 +4,15 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Persistente Quarantaene-Senke
+// MARK: - Persistent quarantine sink
 //
-// Die Referenz-Senke haelt Vorfaelle im Speicher; ein Neustart leert den
-// Beweismittelschrank. Wer den Injection-Katalog an echten Vorfaellen
-// nachschaerfen will, braucht sie ueber den Prozess hinaus — und trifft mit
-// der Angabe eines Ablageverzeichnisses AUSDRUECKLICH die Entscheidung,
-// Inhalt der konfigurierten Stufe auf Platte zu legen. Der Default bleibt
-// die Speicher-Senke.
+// Keeps samples across restarts. Configuring a storage directory is the
+// operator's explicit decision to write quarantined content to disk.
 //
-// Bauform: EINE Datei je Vorfall, die Ablauffrist steht im Dateinamen
-// (`q-<ablauf-ms>-<kennung>.json`). Loeschen heisst damit: Verzeichnis
-// lesen, Namen vergleichen, Datei entfernen — keine Datei muss dafuer
-// geoeffnet oder umgeschrieben werden. Ein Sammel-Journal (eine Datei pro
-// Tag) hielte Eintraege bis zu 24 Stunden ueber ihre Frist hinaus; die
-// Frist ist aber laut `QuarantineSink`-Vertrag eine Zusage, keine
-// Empfehlung.
+// One file per sample with the expiry in the file name
+// (`q-<expiry-ms>-<id>.json`), so expiring needs a directory listing and a
+// delete. A daily journal file would keep entries past their retention, which
+// the `QuarantineSink` contract does not allow.
 
 public actor FileQuarantineSink: QuarantineSink {
 
@@ -32,10 +25,9 @@ public actor FileQuarantineSink: QuarantineSink {
     private let encoder: JSONEncoder
     private var failedWrites = 0
 
-    /// Legt das Verzeichnis an und prueft mit einer Schreibprobe, dass es
-    /// beschreibbar ist. Fail-closed beim Start: ein Betreiber, der eine
-    /// persistente Quarantaene konfiguriert, soll den Fehler sofort sehen —
-    /// nicht als stillen Verlust beim ersten Vorfall.
+    /// Creates the directory and probes it with a test write, so a
+    /// misconfiguration fails at startup and not as a silent loss on the
+    /// first sample.
     public init(directory: URL, maxSamples: Int = 10_000) throws {
         self.directory = directory
         self.maxSamples = maxSamples
@@ -69,16 +61,14 @@ public actor FileQuarantineSink: QuarantineSink {
             let data = try encoder.encode(sample)
             try data.write(to: directory.appendingPathComponent(name), options: .atomic)
         } catch {
-            // Der Vertrag laesst `store` nicht werfen; ein Zaehler macht den
-            // Verlust wenigstens sichtbar, statt ihn zu verschlucken.
+            // `store` cannot throw; the counter makes the loss visible.
             failedWrites += 1
         }
         enforceCap()
     }
 
-    /// Deckel gegen Volllaufen: liegen mehr Vorfaelle als `maxSamples` im
-    /// Verzeichnis, fallen die mit der aeltesten Frist zuerst — dieselbe
-    /// Regel wie in der Speicher-Senke, nur auf Platte.
+    /// Bounds disk usage: above `maxSamples`, the samples with the earliest
+    /// expiry are removed first.
     private func enforceCap() {
         let files = storedFileURLs()
         guard files.count > maxSamples else { return }
@@ -90,14 +80,12 @@ public actor FileQuarantineSink: QuarantineSink {
         }
     }
 
-    /// Wie viele Vorfaelle nicht geschrieben werden konnten.
+    /// Number of samples that could not be written.
     public func failedWriteCount() -> Int { failedWrites }
 
-    /// Entfernt abgelaufene Vorfaelle. Laeuft vor jedem `store` mit; ein
-    /// Betreiber kann sie zusaetzlich periodisch aufrufen, damit auch eine
-    /// stille Instanz ihre Frist haelt. Dateien, deren Name nicht dem Schema
-    /// entspricht, werden nie angefasst — loeschen ist hier die gefaehrliche
-    /// Richtung, nicht behalten.
+    /// Removes expired samples. Runs before every `store`; call it
+    /// periodically as well so that an idle instance honors the retention.
+    /// Files without a parsable expiry in their name are left alone.
     public func sweep(now: Date = Date()) {
         for url in storedFileURLs() {
             guard let expiry = Self.expiry(of: url) else { continue }
@@ -115,7 +103,7 @@ public actor FileQuarantineSink: QuarantineSink {
         }
     }
 
-    /// Liest die Ablauffrist aus dem Dateinamen `q-<ablauf-ms>-<kennung>.json`.
+    /// Reads the expiry from the file name `q-<expiry-ms>-<id>.json`.
     private static func expiry(of url: URL) -> Date? {
         let parts = url.lastPathComponent.split(separator: "-", maxSplits: 2)
         guard parts.count == 3, let milliseconds = Double(parts[1]) else { return nil }

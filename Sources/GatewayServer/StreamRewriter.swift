@@ -4,28 +4,22 @@
 import Foundation
 import InputFirewall
 
-// MARK: - De-Maskierung im Datenstrom
+// MARK: - Unmasking in the response stream
 //
-// Das Problem, das jede streamende Gateway-Implementierung trifft: Ein
-// Platzhalter kommt zerteilt an.
+// A placeholder can arrive split across chunks:
 //
-//   Chunk 1: "Ich habe [Pers"
-//   Chunk 2: "on-1] notiert."
+//   Chunk 1: "I have noted [Pers"
+//   Chunk 2: "on-1]."
 //
-// Wer jeden Chunk einzeln zurueckuebersetzt, findet in keinem der beiden den
-// vollstaendigen Platzhalter — er wandert unuebersetzt zum Nutzer. Deshalb
-// haelt der Rewriter ein Stueck Text zurueck, bis feststeht, dass es kein
-// angefangener Platzhalter mehr sein kann.
-//
-// Zurueckgehalten wird nur, was tatsaechlich der Anfang eines bekannten
-// Platzhalters sein KOENNTE (Praefix-Pruefung). Auf normalem Text fliesst
-// dadurch alles ohne Verzoegerung durch — die Latenz-Kosten entstehen nur
-// unmittelbar an einer Platzhalter-Grenze.
+// Unmasking each chunk on its own would miss the placeholder and deliver it
+// unresolved. The rewriter therefore holds back any tail that could be the
+// start of a known placeholder (prefix check). Ordinary text passes without
+// delay.
 
 public struct StreamRewriter {
 
     private let session: MaskingSession
-    /// Alle echten Praefixe aller Ersatzformen. Einmal gebaut, dann O(1)-Pruefung.
+    /// All proper prefixes of all placeholders. Built once, then an O(1) check.
     private let prefixes: Set<String>
     private let maxKeyLength: Int
     private var buffer = ""
@@ -37,8 +31,7 @@ public struct StreamRewriter {
         for key in session.mapping.keys {
             maxLength = max(maxLength, key.count)
             var partial = ""
-            // Nur ECHTE Praefixe: der vollstaendige Schluessel wird sofort
-            // ersetzt und muss nicht zurueckgehalten werden.
+            // Proper prefixes only: a complete key is replaced right away.
             for ch in key.dropLast() {
                 partial.append(ch)
                 prefixes.insert(partial)
@@ -48,12 +41,11 @@ public struct StreamRewriter {
         self.maxKeyLength = maxLength
     }
 
-    /// Ist ueberhaupt nichts zu ersetzen, arbeitet der Rewriter als Durchreiche
-    /// ohne jede Pufferung.
+    /// With nothing to replace, the rewriter passes chunks through unbuffered.
     public var isPassthrough: Bool { session.isEmpty }
 
-    /// Nimmt ein Bruchstueck entgegen und gibt zurueck, was sicher ausgeliefert
-    /// werden kann — bereits zurueckuebersetzt.
+    /// Takes a chunk and returns the text that is safe to deliver, already
+    /// unmasked.
     public mutating func push(_ chunk: String) -> String {
         guard !isPassthrough else { return chunk }
         buffer += chunk
@@ -67,8 +59,8 @@ public struct StreamRewriter {
         return session.unmask(emittable)
     }
 
-    /// Gibt den Rest frei. Nach dem Ende des Stroms kann nichts mehr folgen,
-    /// also darf auch ein angefangener Platzhalter raus — er war keiner.
+    /// Releases the rest at the end of the stream. A tail still held back was
+    /// not a placeholder after all.
     public mutating func flush() -> String {
         guard !buffer.isEmpty else { return "" }
         let rest = session.unmask(buffer)
@@ -76,13 +68,12 @@ public struct StreamRewriter {
         return rest
     }
 
-    /// Laenge des Endstuecks, das der Anfang eines Platzhalters sein koennte.
+    /// Length of the buffer tail that could be the start of a placeholder.
     private func pendingPrefixLength() -> Int {
         guard maxKeyLength > 1 else { return 0 }
         let limit = min(maxKeyLength - 1, buffer.count)
         guard limit > 0 else { return 0 }
-        // Vom laengsten moeglichen Anfang abwaerts: der erste Treffer ist der
-        // sichere Rueckhalt.
+        // Longest candidate first: the first match is the safe length to hold back.
         for length in stride(from: limit, through: 1, by: -1) {
             let suffix = String(buffer.suffix(length))
             if prefixes.contains(suffix) { return length }

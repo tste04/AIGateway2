@@ -5,30 +5,14 @@ import Foundation
 import GatewayCore
 import InputFirewall
 
-// MARK: - Konfiguration aus einer Datei
+// MARK: - File-based configuration
 //
-// Bis hierhin war das Gateway eine Bibliothek: wer es betreiben wollte, schrieb
-// ein Host-Programm und verdrahtete die Stufen im Code. Das ist fuer einen
-// Einbau richtig und fuer einen Betrieb falsch — eine Schwelle zu aendern darf
-// keinen Compiler brauchen.
+// Translates a JSON file into ready-made components. It lives in
+// `GatewayServer` so that host programs can use it and tests need no process.
 //
-// Diese Datei ist der uebersetzende Rand: JSON hinein, fertige Bausteine
-// heraus. Sie liegt in `GatewayServer` und nicht im Daemon, damit auch ein
-// Host-Programm sie nutzen kann — und damit sie testbar ist, ohne einen Prozess
-// zu starten.
-//
-// ZWEI FESTLEGUNGEN, die nicht bequem sind:
-//
-// 1. **Der API-Schluessel steht NICHT in der Datei.** Er kommt aus der Umgebung
-//    (`AIGATEWAY_UPSTREAM_API_KEY`). Konfigurationsdateien landen in der
-//    Versionsverwaltung, in Backups und in Fehlerberichten; ein Schluessel
-//    darin ist irgendwann veroeffentlicht. Ein Feld dafuer anzubieten hiesse,
-//    genau das zu erlauben — deshalb gibt es keines.
-// 2. **Unbekannte Schluessel sind ein Fehler, kein Achselzucken.** Ein
-//    verschriebenes `similarityTreshold` still zu ignorieren heisst, mit einer
-//    Einstellung zu laufen, die der Betreiber gesetzt zu haben glaubt. Bei
-//    einer Sicherheitskomponente ist das die schlechtere Haelfte von
-//    „tolerant lesen".
+// Secrets come from the environment only, never from the file: configuration
+// files end up in version control, backups and bug reports. Unknown keys are
+// an error, so a misspelled setting cannot be silently ignored.
 
 public struct DaemonConfiguration: Sendable {
 
@@ -40,29 +24,25 @@ public struct DaemonConfiguration: Sendable {
     public var cache: SemanticCachePolicy
     public var rateLimit: RateLimitPolicy
     public var quarantine: QuarantinePolicy
-    /// Ablageverzeichnis der Quarantaene. `nil` = Speicher-Senke (Default);
-    /// gesetzt = persistente Datei-Senke, siehe `makeQuarantineSink()`.
+    /// Quarantine directory. `nil` selects the in-memory sink, a value the
+    /// file sink (see `makeQuarantineSink()`).
     public var quarantineDirectory: URL?
     public var maskingSessions: MaskingSessionPolicy?
-    /// Endpunkt der naechsten Stufe. Gesetzt = Stufenbetrieb (`StageDownstream`),
-    /// leer = Proxy-Betrieb auf den konfigurierten Provider.
+    /// Endpoint of the next stage. Set selects stage mode, `nil` proxy mode.
     public var nextStageURL: URL?
-    /// Wie lange beim Abschalten auf laufende Anfragen gewartet wird.
+    /// Drain timeout in seconds for in-flight requests at shutdown.
     public var drainSeconds: TimeInterval
-    /// HTTP-Embedder fuer die semantische Cache-Stufe. `nil` heisst: kein
-    /// Embedder, der Cache arbeitet dann rein exakt. Der API-Schluessel kommt
-    /// wie der Upstream-Schluessel NUR aus der Umgebung
-    /// (`AIGATEWAY_EMBEDDER_API_KEY`), nie aus der Datei.
+    /// HTTP embedder for the semantic cache. `nil` leaves the cache exact-only.
+    /// Its API key comes from `AIGATEWAY_EMBEDDER_API_KEY`.
     public var embedderBaseURL: URL?
     public var embedderPath: String
     public var embedderModel: String
     public var embedderTimeout: TimeInterval
     public var embedderAPIKey: String?
-    /// Mandanten-Identitaet ueber ein geteiltes Geheimnis. Aus = anonym (eine
-    /// Partition). Das Geheimnis kommt NUR aus der Umgebung
-    /// (`AIGATEWAY_IDENTITY_SECRET`), nie aus der Datei.
+    /// Tenant identity via the shared secret in `AIGATEWAY_IDENTITY_SECRET`.
+    /// Off means every caller is anonymous and shares one partition.
     public var identityEnabled: Bool
-    /// Duerfen Anfragen ohne Identitaets-Header als anonym durchlaufen?
+    /// Whether requests without identity headers pass as anonymous.
     public var identityAllowAnonymous: Bool
     public var identitySecret: String?
 
@@ -108,7 +88,7 @@ public struct DaemonConfiguration: Sendable {
         self.identitySecret = identitySecret
     }
 
-    // MARK: - Lesen
+    // MARK: - Loading
 
     public enum ConfigurationError: Error, Equatable, CustomStringConvertible {
         case unreadable(String)
@@ -178,9 +158,7 @@ public struct DaemonConfiguration: Sendable {
             try server.finish()
         }
 
-        // Der Schluessel kommt ausschliesslich aus der Umgebung — siehe
-        // Kopfkommentar, Festlegung 1. Ein `apiKey` in der Datei faellt als
-        // unbekannter Schluessel durch, wie jeder andere auch.
+        // Environment only. An `apiKey` in the file fails as an unknown key.
         config.gateway.apiKey = environment["AIGATEWAY_UPSTREAM_API_KEY"]
 
         if var policy = try root.subsection("policy") {
@@ -253,9 +231,8 @@ public struct DaemonConfiguration: Sendable {
         }
 
         if var sessions = try root.subsection("maskingSessions") {
-            // Die Werte werden auch bei `enabled: false` gelesen: sie sind
-            // dann wirkungslos, aber nicht unbekannt — eine vorbereitete
-            // Konfiguration mit ausgeschaltetem Speicher ist kein Tippfehler.
+            // Read even when disabled, so a prepared section does not fail with
+            // unknown keys.
             let enabled = sessions.bool("enabled") ?? false
             var policy = MaskingSessionPolicy()
             if let value = sessions.double("timeToLive") { policy.timeToLive = value }
@@ -279,7 +256,7 @@ public struct DaemonConfiguration: Sendable {
             if let value = embedder.double("timeout") { config.embedderTimeout = value }
             try embedder.finish()
         }
-        // Wie der Upstream-Schluessel: nur aus der Umgebung.
+        // Environment only, like the upstream key.
         config.embedderAPIKey = environment["AIGATEWAY_EMBEDDER_API_KEY"]
 
         if var identity = try root.subsection("identity") {
@@ -298,18 +275,14 @@ public struct DaemonConfiguration: Sendable {
         if let value = root.double("drainSeconds") { config.drainSeconds = value }
         try root.finish()
 
-        // Identitaet eingeschaltet, aber kein Geheimnis: fail-closed und LAUT.
-        // Still auf anonym zurueckzufallen liesse den Betreiber glauben, er
-        // trenne Mandanten, waehrend alle eine Partition teilen.
+        // Fail closed: a silent fallback to anonymous would put all tenants in
+        // one partition while the operator believes they are separated.
         if config.identityEnabled, (config.identitySecret ?? "").isEmpty {
             throw ConfigurationError.badValue(
                 "identity", "enabled but AIGATEWAY_IDENTITY_SECRET is unset")
         }
-        // Der gefaehrliche Dreiklang: der Cache spielt Antworten in einer
-        // Partition aus, ein oeffentlicher Bind laesst beliebige Aufrufer an, und
-        // ohne Identitaet teilen sich ALLE dieselbe Partition — der Cache wuerde
-        // die Antwort eines Aufrufers an einen fremden ausspielen. Das ist keine
-        // Betriebswahl, sondern eine falsch-sichere Konfiguration; abweisen.
+        // A cache on a non-loopback bind without identity puts all callers in
+        // one partition and would serve one caller's answer to another.
         if config.cache.enabled, !config.gateway.loopbackOnly, !config.identityEnabled {
             throw ConfigurationError.badValue(
                 "cache", "enabled with a non-loopback bind and no identity — the cache "
@@ -320,15 +293,8 @@ public struct DaemonConfiguration: Sendable {
         return config
     }
 
-    /// Ein Abschnitt der Datei, der MITSCHREIBT, was gelesen wurde.
-    ///
-    /// Vorher standen die erlaubten Schluessel in einer separaten Liste, die
-    /// von Hand mit den Lesungen synchron zu halten war — ein vergessener
-    /// Listeneintrag machte aus einer gueltigen Einstellung einen Fehler, ein
-    /// vergessenes Lesen aus einem gelisteten Schluessel eine stille
-    /// Wirkungslosigkeit. Jetzt IST die Lesung die Liste: was am Ende nicht
-    /// gelesen wurde, ist unbekannt. Der Fehlermodus aus dem Kopfkommentar
-    /// bleibt derselbe; er laesst sich nur nicht mehr durch Vergessen umgehen.
+    /// A file section that records which keys were read. `finish()` reports
+    /// every other key as unknown, so no separate list of allowed keys exists.
     private struct Section {
         let name: String
         private let values: [String: Any]
@@ -376,23 +342,15 @@ public struct DaemonConfiguration: Sendable {
         }
     }
 
-    // MARK: - Zusammenbau
+    // MARK: - Assembly
 
-    /// Baut die Pipeline aus der Konfiguration.
-    ///
-    /// Die Reihenfolge der Stufen steckt in `GatewayPipeline`, nicht hier —
-    /// eine Konfiguration darf Stufen an- und abschalten, aber niemals ihre
-    /// Position bestimmen. Sonst waere die Sicherheitsordnung aus DECISIONS
-    /// eine Einstellung.
+    /// Builds the pipeline. Configuration switches stages on and off but never
+    /// reorders them: the security-relevant order is fixed in `GatewayPipeline`.
     public func makePipeline(embedder: Embedder? = nil,
                              quarantineSink: QuarantineSink? = nil) -> GatewayPipeline {
         GatewayPipeline(
-            // `baseDirectory: nil` — der Vault bleibt im Speicher. Er ordnet
-            // Platzhaltern KLARDATEN zu; ihn auf Platte zu legen macht aus
-            // einer Maskierung eine Datei mit genau den Personendaten, die sie
-            // vom Provider fernhalten sollte. Wer stabile Tokens ueber
-            // Neustarts braucht, trifft diese Entscheidung im Host-Programm
-            // bewusst — eine Konfigurationszeile ist dafuer zu billig.
+            // `baseDirectory: nil` keeps the vault, which maps placeholders to
+            // original values, in memory. Persisting it is a host program decision.
             pii: pii ? PIIGate(policy: .gatewayDefault, baseDirectory: nil) : nil,
             malware: malware ? StructuralPayloadScanner() : nil,
             dlp: dlp ? DLPScanner() : nil,
@@ -407,36 +365,28 @@ public struct DaemonConfiguration: Sendable {
         rateLimit.enabled ? RateGuard(policy: rateLimit) : nil
     }
 
-    /// Der Beweismittelschrank fuer den Feedback Loop. `nil`, wenn die
-    /// Quarantaene aus ist. Default bleibt der In-Memory-Sink: ein Neustart
-    /// leert ihn, nichts liegt auf Platte. Erst die AUSDRUECKLICHE Angabe
-    /// eines Verzeichnisses (`quarantine.directory`) schaltet auf die
-    /// Datei-Senke um — diese Zeile IST die Betreiber-Entscheidung, Inhalt
-    /// der konfigurierten Stufe persistent abzulegen (Begruendung der
-    /// Kehrtwende gegenueber der reinen Host-Programm-Loesung: DECISIONS.md,
-    /// Quarantaene-Abschnitt). Wirft, wenn das Verzeichnis nicht beschreibbar
-    /// ist — fail-closed beim Start, kein stiller Verlust beim ersten Vorfall.
+    /// The quarantine sink, or `nil` if quarantine is off.
+    ///
+    /// The default is the in-memory sink, so nothing reaches disk. Only an
+    /// explicit `quarantine.directory` selects the file sink. Throws if the
+    /// directory is not writable, so the failure surfaces at startup rather
+    /// than as a lost sample.
     public func makeQuarantineSink() throws -> QuarantineSink? {
         guard quarantine.enabled else { return nil }
         guard let directory = quarantineDirectory else { return MemoryQuarantineSink() }
         return try FileQuarantineSink(directory: directory)
     }
 
-    /// Der Embedder fuer die semantische Cache-Stufe, oder `nil`. Ohne ihn
-    /// arbeitet der Cache rein exakt — die zweite Stufe verliert Reichweite,
-    /// nicht Funktion. Bricht keine harte Regel: ausgehende `URLSession` ist die
-    /// erlaubte Netz-Ausnahme.
+    /// The embedder for the semantic cache, or `nil` (exact matches only).
     public func makeEmbedder() -> Embedder? {
         guard let url = embedderBaseURL else { return nil }
         return HTTPEmbedder(baseURL: url, path: embedderPath, model: embedderModel,
                             apiKey: embedderAPIKey, timeout: embedderTimeout)
     }
 
-    /// Stellt den Aufrufer fest. Ohne eingeschaltete Identitaet der anonyme
-    /// Resolver — er IGNORIERT Identitaets-Header, statt ihnen zu folgen (eine
-    /// Partition, niemand kann eine waehlen). Mit Identitaet der
-    /// `SharedSecretPrincipalResolver`; dass das Geheimnis dann gesetzt ist,
-    /// hat `parse` bereits fail-closed geprueft.
+    /// The caller resolver. With identity off it is the anonymous resolver,
+    /// which ignores identity headers so that no caller can pick a partition.
+    /// With identity on, `parse` has already rejected a missing secret.
     public func makePrincipalResolver() -> PrincipalResolver {
         guard identityEnabled, let secret = identitySecret,
               let resolver = SharedSecretPrincipalResolver(

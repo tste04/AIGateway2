@@ -4,27 +4,17 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Ziel: die naechste Stufe
+// MARK: - Target: the next stage
 //
-// Im Zielbild liegt unter dem Gateway nicht der Modellanbieter, sondern die
-// Policy Engine — und darunter erst Router, Orchestrator, Agent Loop. Der
-// `ProviderDownstream` daneben ist die Abkuerzung fuer den Alleinbetrieb; DIES
-// hier ist die Betriebsart, die ins Zielbild passt.
+// Stage mode. Unlike a provider, the next stage receives the request plus the
+// firewall verdict, so it does not repeat the assessment. The format is
+// canonical and provider-neutral: `GatewayHandoff` as JSON.
 //
-// Der Unterschied ist nicht die Adresse, sondern WAS uebergeben wird. Ein
-// Provider bekommt eine Anfrage. Die naechste Stufe bekommt eine Anfrage PLUS
-// das Urteil der Firewall — sonst muesste sie die Bewertung wiederholen, die
-// hier bereits stattgefunden hat, und zwei Stellen entschieden ueber dieselbe
-// Frage. Deshalb ist das Format kanonisch und providerfrei: `GatewayHandoff`
-// als JSON, nicht der Dialekt irgendeines Anbieters.
-//
-// WAS NICHT MITGEHT: der `message`-Text der Befunde. Er ist Anzeigetext und
-// darf laut Konvention frei umformuliert werden — eine Gegenstelle, die darauf
-// prueft, bricht beim naechsten Textlauf. Uebergeben werden `rule`, `category`,
-// `severity`, `weight` und `occurrences`: die maschinell auswertbaren Felder,
-// dieselbe Linie wie beim `AuditEvent`.
+// The `message` text of a finding is not sent: it is display text that may be
+// reworded. Only the machine-readable fields go out (`rule`, `category`,
+// `severity`, `weight`, `occurrences`).
 
-/// Reicht die geprueften Anfragen an die naechste Stufe der Kette weiter.
+/// Forwards checked requests to the next stage of the chain.
 public struct StageDownstream: Downstream {
 
     private let url: URL
@@ -32,11 +22,10 @@ public struct StageDownstream: Downstream {
     private let client: UpstreamClient
 
     /// - Parameters:
-    ///   - url: Endpunkt der naechsten Stufe. Ein Pfad, beide Betriebsarten —
-    ///     `stream` im Rumpf sagt, welche gemeint ist.
-    ///   - headers: Zusaetzliche Kopfzeilen, etwa ein Dienst-Token. Der
-    ///     Aufrufer setzt sie; diese Naht kennt kein Authentifizierungsschema,
-    ///     weil sie keines erfinden soll.
+    ///   - url: Endpoint of the next stage. One path serves both the single
+    ///     and the streamed response; `stream` in the body selects which.
+    ///   - headers: Additional headers, such as a service token. This type
+    ///     defines no authentication scheme of its own.
     public init(url: URL, headers: [String: String] = [:],
                 client: UpstreamClient = UpstreamClient()) {
         self.url = url
@@ -62,10 +51,9 @@ public struct StageDownstream: Downstream {
         return events.reportedUsage()
     }
 
-    /// Der Leser der Stufen-Seite: NDJSON statt SSE, weil die Gegenstelle ein
-    /// Dienst ist, kein Browser — eine Zeile ist ein JSON-Objekt, das genuegt
-    /// und spart die Rahmung. Unlesbare Zeilen werden uebersprungen, ein
-    /// `{"error": ...}` wird gemerkt statt verschluckt.
+    /// The stage-side reader. NDJSON rather than SSE because the peer is a
+    /// service, not a browser. Unreadable lines are skipped; an
+    /// `{"error": ...}` is recorded, not swallowed.
     static func collector() -> StreamCollector {
         StreamCollector(framing: .newlineDelimitedJSON) { payload in
             guard let object = try? JSONSerialization.jsonObject(with: Data(payload.utf8))
@@ -78,7 +66,7 @@ public struct StageDownstream: Downstream {
         }
     }
 
-    // MARK: - Kanonische Form
+    // MARK: - Canonical form
 
     static func encode(_ handoff: GatewayHandoff, stream: Bool) throws -> Data {
         var request = handoff.request
@@ -87,9 +75,7 @@ public struct StageDownstream: Downstream {
         var principal: [String: Any] = ["subject": handoff.principal.subject]
         if let tenant = handoff.principal.tenant { principal["tenant"] = tenant }
         if !handoff.principal.scopes.isEmpty {
-            // Sortiert, damit derselbe Aufrufer dieselbe Zeile erzeugt — eine
-            // Gegenstelle, die mitschreibt, soll nicht ueber Set-Reihenfolge
-            // stolpern.
+            // Sorted so the same caller always produces the same line.
             principal["scopes"] = handoff.principal.scopes.sorted()
         }
 
@@ -108,8 +94,7 @@ public struct StageDownstream: Downstream {
             "findings": findings,
         ]
 
-        // Maskiert und bereinigt — das ist der Stand, den die naechste Stufe
-        // sehen darf, und der einzige, den sie bekommt.
+        // Masked and sanitized: the only version the next stage gets to see.
         var payload: [String: Any] = [
             "model": request.model,
             "stream": request.stream,
@@ -129,11 +114,8 @@ public struct StageDownstream: Downstream {
         return try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
     }
 
-    /// Liest die Antwort der naechsten Stufe.
-    ///
-    /// Tolerant wie die Provider-Adapter und aus demselben Grund: die Formate
-    /// am Rand sind unregelmaessig, und ein strenger Decoder scheitert an
-    /// einem zusaetzlichen Feld, statt die Antwort zu lesen, die da ist.
+    /// Reads the response of the next stage. Lenient like the provider
+    /// adapters: an extra field must not make the response unreadable.
     static func decodeResponse(_ data: Data) throws -> ChatResponse {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw GatewayServerError.malformedRequest("stage response is not a JSON object")

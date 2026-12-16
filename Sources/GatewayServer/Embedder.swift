@@ -4,32 +4,23 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Einbettung fuer die zweite Cache-Stufe
+// MARK: - Embeddings for the semantic cache stage
 //
-// Nach DECISIONS (Grundentscheidung 3): API-foermig und lokal lauffaehig. Eine
-// HTTP-Implementierung mit konfigurierbarer Basis-URL — Ollama auf derselben
-// Maschine oder eine Cloud-API, das ist Betreiberwahl. Kein Modell im Prozess:
-// das waere eine Abhaengigkeit, und der Kern bleibt netzfrei.
-//
-// Der Embedder ist OPTIONAL. Ohne ihn arbeitet der Cache nur mit exakten
-// Treffern — das ist der wertvollere Teil und kostet nichts. Die semantische
-// Stufe ist der Aufschlag, nicht die Grundlage.
+// One HTTP implementation with a configurable base URL (a local Ollama or a
+// cloud API); no model runs in-process. The embedder is optional: without it
+// the cache serves exact hits only.
 
 public protocol Embedder: Sendable {
-    /// Vektor zu einem Text. Wirft, wenn der Dienst nicht erreichbar ist —
-    /// der Aufrufer faellt dann auf exakte Treffer zurueck.
+    /// Returns the embedding vector for `text`. Throws if the service is
+    /// unreachable; the caller then falls back to exact hits.
     func embed(_ text: String) async throws -> [Double]
 }
 
-/// Holt Vektoren ueber HTTP.
+/// Fetches vectors over HTTP. Accepts the three common response shapes:
 ///
-/// Liest die drei gaengigen Antwortformen tolerant, aus demselben Grund wie
-/// die Provider-Adapter: die Formate sind unregelmaessig, und ein neuer
-/// Dienst soll keinen Eingriff erzwingen.
-///
-///   Ollama (aelter):  `{"embedding": [...]}`
-///   Ollama (neuer):   `{"embeddings": [[...]]}`
-///   OpenAI-foermig:   `{"data": [{"embedding": [...]}]}`
+///   Ollama (older):  `{"embedding": [...]}`
+///   Ollama (newer):  `{"embeddings": [[...]]}`
+///   OpenAI-style:    `{"data": [{"embedding": [...]}]}`
 public struct HTTPEmbedder: Embedder {
 
     private let url: URL
@@ -38,12 +29,10 @@ public struct HTTPEmbedder: Embedder {
     private let client: UpstreamClient
 
     /// - Parameters:
-    ///   - baseURL: Basis des Dienstes, z. B. `http://127.0.0.1:11434`.
-    ///   - path: Endpunkt unterhalb der Basis. Default ist Ollamas Pfad.
-    ///   - model: Einbettungs-Modell.
-    ///   - timeout: knapp gehalten — der Cache liegt im synchronen Pfad, und
-    ///     ein langsamer Embedder darf die Anfrage nicht teurer machen als der
-    ///     Modellaufruf, den er einspart.
+    ///   - baseURL: Base URL of the service, e.g. `http://127.0.0.1:11434`.
+    ///   - path: Endpoint below the base URL. Defaults to Ollama's path.
+    ///   - timeout: Kept short: the cache sits in the request path, and a
+    ///     slow embedder must not cost more than the model call it saves.
     public init(baseURL: URL,
                 path: String = "api/embeddings",
                 model: String = "nomic-embed-text",
@@ -56,8 +45,7 @@ public struct HTTPEmbedder: Embedder {
     }
 
     public func embed(_ text: String) async throws -> [Double] {
-        // `prompt` bedient Ollama, `input` die OpenAI-foermigen Dienste. Beide
-        // zu senden ist harmlos: jeder liest das Feld, das er kennt.
+        // Ollama reads `prompt`, OpenAI-style services read `input`.
         let body = try JSONHelper.data(["model": model, "prompt": text, "input": text])
         var headers: [String: String] = [:]
         if let apiKey { headers["Authorization"] = "Bearer \(apiKey)" }
@@ -79,12 +67,9 @@ public struct HTTPEmbedder: Embedder {
         return nil
     }
 
-    /// Liest ein Zahlen-Array, egal ob JSONSerialization es als `[Double]` oder
-    /// — auf Linux haeufig — als `[NSNumber]` geliefert hat. `nil` bei leer oder
-    /// Nicht-Array. Frueher deckte der NSNumber-Fallback nur den flachen
-    /// `embedding`-Zweig ab; die neueren `embeddings`- und `data`-Formen fielen
-    /// auf Linux durch, der Sicherungsschalter feuerte, obwohl der Dienst
-    /// korrekt geantwortet hatte.
+    /// Reads a number array that JSONSerialization delivers as `[Double]` or,
+    /// commonly on Linux, as `[NSNumber]`. Returns `nil` for an empty array or
+    /// a non-array.
     static func doubles(from value: Any?) -> [Double]? {
         if let d = value as? [Double], !d.isEmpty { return d }
         if let n = value as? [NSNumber], !n.isEmpty { return n.map(\.doubleValue) }
@@ -92,13 +77,12 @@ public struct HTTPEmbedder: Embedder {
     }
 }
 
-// MARK: - Aehnlichkeit
+// MARK: - Similarity
 
 enum VectorMath {
 
-    /// Kosinus-Aehnlichkeit. `nil`, wenn die Vektoren nicht vergleichbar sind
-    /// (verschiedene Laenge, Nullvektor) — dann gibt es keinen Treffer, statt
-    /// einer erfundenen Zahl.
+    /// Returns `nil` if the vectors are not comparable (different lengths,
+    /// zero vector), so the caller sees no hit rather than a made-up score.
     static func cosineSimilarity(_ a: [Double], _ b: [Double]) -> Double? {
         guard a.count == b.count, !a.isEmpty else { return nil }
         var dot = 0.0, normA = 0.0, normB = 0.0

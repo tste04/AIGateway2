@@ -4,12 +4,10 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Kanonisches Modell
+// MARK: - Canonical model
 //
-// Drei Provider-Dialekte, eine interne Form. Ohne diese Zwischenschicht muesste
-// jede Firewall-Stufe drei JSON-Formate kennen — und jeder neue Provider
-// brauchte einen Eingriff in die Sicherheitslogik. Adapter uebersetzen an den
-// Raendern, die Mitte bleibt neutral.
+// One internal form for all provider dialects. Adapters translate at the edges,
+// so the firewall stages never parse provider JSON.
 
 public struct ChatMessage: Sendable, Codable, Equatable {
     public enum Role: String, Sendable, Codable {
@@ -25,11 +23,8 @@ public struct ChatMessage: Sendable, Codable, Equatable {
     }
 }
 
-/// Ein binaerer Anhang.
-///
-/// Die Angriffsflaeche der Malware-Stufe. `mediaType` und `name` sind
-/// BEHAUPTUNGEN des Aufrufers und werden nie geglaubt — ihr Wert liegt darin,
-/// sie gegen den tatsaechlichen Inhalt zu pruefen.
+/// A binary attachment, the input of the malware stage. `mediaType` and `name`
+/// are caller claims: never trusted, only checked against the actual content.
 public struct Attachment: Sendable, Codable, Equatable {
     public var name: String?
     public var mediaType: String?
@@ -48,12 +43,9 @@ public struct ChatRequest: Sendable, Codable, Equatable {
     public var stream: Bool
     public var temperature: Double?
     public var maxTokens: Int?
-    /// Binaere Anhaenge. Werden von den HTTP-Adaptern derzeit NICHT befuellt:
-    /// die Dialekte tragen Bilder in Inhaltsbloecken, und die weiterzureichen
-    /// waere echte Multimodalitaet, die dieses Repo noch nicht baut. Statt sie
-    /// still fallen zu lassen, weisen die Adapter solche Anfragen ab. Wer die
-    /// Bibliothek direkt benutzt, fuellt das Feld selbst — und bekommt damit
-    /// die Malware-Stufe.
+    /// Filled by library callers only, which enables the malware stage. The
+    /// HTTP adapters reject requests with binary content blocks instead of
+    /// filling this field or dropping the blocks silently.
     public var attachments: [Attachment]
 
     public init(model: String, messages: [ChatMessage], stream: Bool = false,
@@ -67,21 +59,19 @@ public struct ChatRequest: Sendable, Codable, Equatable {
         self.attachments = attachments
     }
 
-    /// Der Text, den die Firewall pruefen muss: alles, was ein Modell als
-    /// Anweisung lesen koennte. Systemnachrichten gehoeren dazu — gerade sie
-    /// sind das Ziel einer Injection.
+    /// The text the firewall scans: everything a model could read as an
+    /// instruction, including system messages, the prime injection target.
     public var scannableText: String {
         messages.map(\.content).joined(separator: "\n")
     }
 
-    /// Die letzte Nutzerfrage. Fuer Bibliotheks-Aufrufer, die `PIIGate` mit
-    /// `sparingQuery` betreiben (Frage und Bestand getrennt). Die Pipeline
-    /// selbst maskiert OHNE Schonung — siehe Begruendung in `GatewayPipeline`.
+    /// The last user message, for library callers of `PIIGate` that pass it as
+    /// `sparingQuery`. The pipeline masks without sparing (see `GatewayPipeline`).
     public var lastUserMessage: String? {
         messages.last { $0.role == .user }?.content
     }
 
-    /// Wendet eine Transformation auf jeden Nachrichteninhalt an (Maskierung).
+    /// Applies `transform` to the content of every message (used for masking).
     public func mappingContents(_ transform: (String) -> String) -> ChatRequest {
         var copy = self
         copy.messages = messages.map { ChatMessage(role: $0.role, content: transform($0.content)) }

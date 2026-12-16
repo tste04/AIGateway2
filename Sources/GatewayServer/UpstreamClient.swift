@@ -6,15 +6,12 @@ import Foundation
 import FoundationNetworking
 #endif
 
-// MARK: - Weg nach oben
+// MARK: - Upstream
 //
-// Ausgehend darf `URLSession` verwendet werden: sie gehoert zur Toolchain und
-// ist keine externe Abhaengigkeit. Nur EINGEHEND wird selbst gebaut, weil dort
-// TLS-Terminierung und Protokoll-Details sonst zu Fremdcode zwingen wuerden.
-//
-// Streaming laeuft ueber die Delegate-Schnittstelle statt ueber
-// `URLSession.bytes(for:)` — letztere ist auf aelteren Linux-Foundation-
-// Versionen nicht verfuegbar, die Delegate-Form ueberall.
+// Outgoing requests use `URLSession`: it ships with the toolchain, so it adds
+// no external dependency. Streaming uses the delegate API instead of
+// `URLSession.bytes(for:)`, which is unavailable in older Foundation versions
+// on Linux.
 
 public struct UpstreamClient: Sendable {
 
@@ -34,7 +31,8 @@ public struct UpstreamClient: Sendable {
         return req
     }
 
-    /// Einmalige Antwort.
+    /// Sends the request and returns the response body. Throws `.upstream`
+    /// for a non-2xx status.
     public func send(url: URL, headers: [String: String], body: Data) async throws -> Data {
         let (data, response) = try await dataTask(request(url: url, headers: headers, body: body))
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -45,7 +43,7 @@ public struct UpstreamClient: Sendable {
         return data
     }
 
-    /// Antwortstrom. `onChunk` wird auf einem Hintergrund-Thread aufgerufen.
+    /// Streams the response. `onChunk` is called on a background thread.
     public func stream(url: URL, headers: [String: String], body: Data,
                        onChunk: @escaping @Sendable (Data) -> Void) async throws {
         let req = request(url: url, headers: headers, body: body)
@@ -73,20 +71,16 @@ public struct UpstreamClient: Sendable {
     }
 }
 
-/// Reicht eintreffende Bruchstuecke sofort weiter, statt sie zu sammeln.
+/// Forwards incoming chunks immediately instead of collecting them.
 ///
-/// Prueft den HTTP-Status: die Einmal-Antwort (`send`) wirft bei 4xx/5xx, der
-/// Strom muss dasselbe tun. Antwortet ein Provider auf eine Stream-Anfrage mit
-/// 429/500, traegt der Rumpf einen Fehlerkoerper, KEINE Delta-Ereignisse —
-/// ohne Statuspruefung resuemierte die Continuation erfolgreich und der
-/// Aufrufer meldete faelschlich `status: 200`. Deshalb: bei non-2xx den Rumpf
-/// als Fehlerkoerper sammeln und die Continuation mit `.upstream` beenden.
+/// On a non-2xx status the body is an error body, not delta events: it is
+/// collected and the stream finishes with `.upstream`, as `send` does.
 private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let onChunk: @Sendable (Data) -> Void
     private let onFinish: @Sendable (Error?) -> Void
     private var finished = false
-    /// 0 = Status noch unbekannt (Netzfehler vor der Antwort) → Chunks werden
-    /// durchgereicht, der Abschluss traegt den etwaigen `error`.
+    /// 0 means no status yet (network error before the response): chunks are
+    /// passed through and completion carries the `error`, if any.
     private var statusCode = 0
     private var errorBody = Data()
     private let lock = NSLock()
@@ -105,7 +99,7 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
         lock.lock()
         statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
         lock.unlock()
-        // Weiter empfangen — bei Fehlerstatus, um den Fehlerkoerper zu lesen.
+        // Keep receiving on an error status as well, to read the error body.
         completionHandler(.allow)
     }
 
@@ -114,12 +108,12 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
         let isError = statusIsError
         if isError { errorBody.append(data) }
         lock.unlock()
-        // Bei Fehlerstatus NICHT als Nutz-Delta durchreichen.
+        // An error body is not passed on as payload.
         if !isError { onChunk(data) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        // Genau einmal aufloesen — sonst bricht die Continuation.
+        // Finish exactly once: resuming the continuation twice is a fatal error.
         lock.lock(); defer { lock.unlock() }
         guard !finished else { return }
         finished = true
@@ -133,22 +127,16 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     }
 }
 
-// MARK: - Ereignis-Zerlegung
+// MARK: - Event parsing
 
-/// Zerlegt einen Byte-Strom in Ereignis-Nutzlasten. Beherrscht beide Rahmungen:
-/// SSE (`data: {...}`) und zeilengetrenntes JSON (Ollama).
+/// Splits a byte stream into event payloads. Handles both framings: SSE
+/// (`data: {...}`) and newline-delimited JSON (Ollama).
 ///
-/// Puffert unvollstaendige Zeilen — ein Ereignis darf ueber Chunk-Grenzen
-/// zerfallen, genau wie ein Platzhalter im `StreamRewriter`.
-///
-/// Gepuffert wird auf BYTES, nicht auf einem String. `String(decoding: data,
-/// as: UTF8.self)` je Netz-Chunk waere ein Datenfehler: URLSession liefert die
-/// Bruchstuecke an beliebigen TCP-Grenzen, und endet ein Chunk mitten in einer
-/// Mehrbyte-Sequenz (Umlaut, Emoji), ersetzte das Dekodieren sie durch U+FFFD
-/// — die Fortsetzungsbytes des naechsten Chunks ebenso. Erst an der
-/// Zeilengrenze (0x0A, immer ein einzelnes ASCII-Byte, das keine Sequenz
-/// zerschneidet) wird dekodiert; die angebrochene Sequenz bleibt im
-/// Byte-Puffer, bis ihre restlichen Bytes ankommen.
+/// The buffer holds bytes, not a string: chunks arrive at arbitrary TCP
+/// boundaries, and decoding one that ends inside a multi-byte UTF-8 sequence
+/// would produce U+FFFD. Decoding happens only at a line boundary (0x0A never
+/// splits a sequence); an incomplete line stays buffered until the rest
+/// arrives.
 public struct EventStreamParser {
 
     private let framing: StreamFraming
@@ -164,8 +152,8 @@ public struct EventStreamParser {
 
         while let newline = buffer.firstIndex(of: 0x0A) {
             let lineBytes = buffer[buffer.startIndex..<newline]
-            // `Data(...)` rebasiert die Indizes des Restes auf 0 — sonst
-            // driftete `startIndex` mit jeder Zeile weiter.
+            // `Data(...)` rebases the indices of the remainder to 0; a slice
+            // would let `startIndex` drift with every line.
             buffer = Data(buffer[buffer.index(after: newline)...])
             let line = String(decoding: lineBytes, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,7 +161,7 @@ public struct EventStreamParser {
 
             switch framing {
             case .serverSentEvents:
-                // Nur Datenzeilen tragen Nutzlast; `event:`/`id:`/Kommentare nicht.
+                // Only data lines carry a payload; `event:`, `id:` and comments do not.
                 guard line.hasPrefix("data:") else { continue }
                 let payload = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
                 if !payload.isEmpty { payloads.append(payload) }

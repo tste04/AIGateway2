@@ -4,34 +4,23 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Woher die Identitaet kommt
+// MARK: - Identity resolution
 //
-// Bis hierher hat das Gateway `x-gateway-subject`, `-tenant` und `-scopes`
-// ungeprueft uebernommen. Das war solange folgenlos, wie der `Principal` nur
-// im Audit landete — mit dem Semantic Cache wird er zur ZUGRIFFSGRENZE:
-// `Principal.cachePartition` entsteht aus Mandant und Scopes, also haette ein
-// Aufrufer seine Cache-Partition frei gewaehlt und damit fremde Antworten
-// abgeholt. Genau der Bypass, gegen den partitioniert wird.
+// `Principal.cachePartition` is derived from tenant and scopes, so identity is
+// an access boundary: a caller who could set the `x-gateway-*` identity
+// headers freely could read another partition's cached responses.
 //
-// Deshalb diese Naht, und deshalb ihr Default: **eine unbelegte Behauptung
-// wird nicht geglaubt.** Ohne konfigurierten Resolver werden die Header
-// IGNORIERT (nicht etwa geglaubt), und alles laeuft unter `Principal.anonymous`
-// in einer einzigen Partition. Das ist der Einzelnutzer-Betrieb hinter
-// Loopback — sicher, weil niemand eine Identitaet behaupten kann.
-//
-// Wer Mandanten trennen will, konfiguriert einen Resolver. Der mitgelieferte
-// `SharedSecretPrincipalResolver` deckt den Fall ab, den DECISIONS als
-// Vorbedingung nennt: ein Transportweg, den nur die Identity-Stufe erreicht.
-// Wer signierte Token pruefen will, implementiert das Protokoll mit einer
-// echten Krypto-Bibliothek — hier wird bewusst keine gebaut.
+// Unproven claims are therefore not trusted. The default resolver ignores the
+// headers and runs every request as `Principal.anonymous` in one partition.
+// To separate tenants, configure `SharedSecretPrincipalResolver` or a custom
+// resolver (signed tokens need a real crypto library, none is built here).
 
-/// Ergebnis der Identitaetsfeststellung.
 public enum PrincipalResolution: Sendable, Equatable {
-    /// Identitaet festgestellt und belegt.
+    /// Identity claimed and proven.
     case identified(Principal)
-    /// Keine Identitaet behauptet — Einzelnutzer-Betrieb.
+    /// No identity claimed.
     case anonymous
-    /// Identitaet behauptet, aber nicht belegt. Fuehrt zu 401.
+    /// Identity claimed but not proven; results in a 401.
     case rejected(String)
 }
 
@@ -39,46 +28,38 @@ public protocol PrincipalResolver: Sendable {
     func resolve(_ request: HTTPRequest) -> PrincipalResolution
 }
 
-// MARK: - Default: Behauptungen werden ignoriert
+// MARK: - Default: claims are ignored
 
-/// Ignoriert jede Identitaets-Behauptung und liefert immer `.anonymous`.
-///
-/// Der sichere Default. Wichtig ist, was er NICHT tut: er weist nicht ab,
-/// sondern uebergeht. Ein Aufrufer kann damit keine Partition waehlen — es
-/// gibt nur eine.
+/// The safe default: ignores every identity claim and returns `.anonymous`.
+/// Claims are disregarded rather than rejected; with a single partition a
+/// caller has nothing to choose.
 public struct AnonymousPrincipalResolver: PrincipalResolver {
     public init() {}
     public func resolve(_ request: HTTPRequest) -> PrincipalResolution { .anonymous }
 }
 
-// MARK: - Gemeinsames Geheimnis
+// MARK: - Shared secret
 
-/// Glaubt die Identitaets-Header nur, wenn die Anfrage ein vereinbartes
-/// Geheimnis mitbringt.
+/// Trusts the identity headers only if the request carries an agreed secret.
 ///
-/// Gedacht fuer den Aufbau aus DECISIONS: die Identity-Stufe sitzt davor und
-/// ist die einzige Instanz, die das Geheimnis kennt. Das Gateway prueft damit
-/// nicht die Identitaet selbst — es prueft, dass die Behauptung von der Stufe
-/// stammt, die sie pruefen durfte.
-///
-/// Bewusste Grenze: ein statisches Geheimnis ist kein Token-Format. Es kann
-/// nicht ablaufen und bindet nicht an die konkrete Anfrage. Wer das braucht,
-/// implementiert `PrincipalResolver` mit signierten Token.
+/// Meant for an identity stage in front of the gateway that alone knows the
+/// secret: the gateway verifies that the claim comes from that stage, not the
+/// identity itself. A static secret cannot expire and is not bound to a
+/// request; where that matters, implement `PrincipalResolver` with signed
+/// tokens.
 public struct SharedSecretPrincipalResolver: PrincipalResolver {
 
-    /// Header, in dem das Geheimnis erwartet wird.
+    /// Header expected to carry the secret.
     public static let secretHeader = "x-gateway-auth"
 
     private let secret: String
-    /// Duerfen Anfragen ohne jede Behauptung als anonym durchlaufen?
     private let allowAnonymous: Bool
 
     /// - Parameters:
-    ///   - secret: das vereinbarte Geheimnis. Leer ist nicht erlaubt — sonst
-    ///     wuerde jede Anfrage ohne Header als belegt gelten.
-    ///   - allowAnonymous: `true` (Default) laesst Anfragen ohne Identitaets-
-    ///     Header als `.anonymous` durch; `false` verlangt fuer JEDE Anfrage
-    ///     ein gueltiges Geheimnis.
+    ///   - secret: The agreed secret. Must not be empty: an empty secret
+    ///     would be matched by an empty header value.
+    ///   - allowAnonymous: `true` lets requests without identity headers pass
+    ///     as `.anonymous`; `false` requires a valid secret on every request.
     public init?(secret: String, allowAnonymous: Bool = true) {
         guard !secret.isEmpty else { return nil }
         self.secret = secret
@@ -94,10 +75,8 @@ public struct SharedSecretPrincipalResolver: PrincipalResolver {
         let authenticated = presented.map { Self.constantTimeEquals($0, secret) } ?? false
 
         guard authenticated else {
-            // Eine Behauptung ohne Beleg ist ein Fehler, kein stiller Abstieg
-            // auf anonym: sonst bekaeme ein Angreifer fuer denselben Aufruf
-            // einmal die fremde und einmal die eigene Partition, je nachdem ob
-            // er das Geheimnis errat. Abweisen macht das Scheitern sichtbar.
+            // A claim without proof is rejected, not silently downgraded to
+            // anonymous, which would serve the call from a different partition.
             if claimsIdentity { return .rejected("identity claimed without valid credential") }
             return allowAnonymous ? .anonymous : .rejected("missing credential")
         }
@@ -109,7 +88,7 @@ public struct SharedSecretPrincipalResolver: PrincipalResolver {
             scopes: Self.scopes(from: request.header(Self.scopesHeader))))
     }
 
-    // MARK: - Header-Namen
+    // MARK: - Header names
 
     public static let subjectHeader = "x-gateway-subject"
     public static let tenantHeader = "x-gateway-tenant"
@@ -122,16 +101,12 @@ public struct SharedSecretPrincipalResolver: PrincipalResolver {
             .filter { !$0.isEmpty })
     }
 
-    /// Vergleicht ueber die volle Laenge, ohne fruehen Abbruch.
-    ///
-    /// Kein Krypto-Eigenbau — ein Vergleich ist keine Primitive. Aber ein
-    /// Abbruch beim ersten Unterschied verraet ueber die Laufzeit, wie viele
-    /// Zeichen stimmen, und macht das Geheimnis Zeichen fuer Zeichen erratbar.
+    /// Compares over the full length. An early exit would reveal through
+    /// timing how many leading characters match.
     static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
         let a = Array(lhs.utf8)
         let b = Array(rhs.utf8)
-        // Die Laenge selbst ist kein Geheimnis; sie fliesst trotzdem in das
-        // Ergebnis ein, damit ein Praefix nicht als Treffer durchgeht.
+        // The length is not secret but is mixed in, so a prefix is no match.
         var difference = a.count ^ b.count
         for index in 0..<max(a.count, b.count) {
             let left = index < a.count ? Int(a[index]) : 0

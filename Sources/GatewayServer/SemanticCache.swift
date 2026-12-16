@@ -4,41 +4,23 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Semantic Cache
+// MARK: - Semantic cache
 //
-// Die zweite Haelfte der Gateway-Box aus dem Zielbild. Position im Pfad ist
-// verbindlich (DECISIONS): NACH der Firewall und NACH der Maskierung.
+// Runs after the firewall and after masking (see docs/architecture.md): placed
+// earlier it could be filled with poisoned prompts and would index cleartext.
 //
-//   - Nach der Firewall, weil ein Cache davor mit vergifteten Prompts
-//     befuellbar und an der Firewall vorbei ausspielbar waere.
-//   - Nach der Maskierung, weil sonst Klardaten im Cache-Index laegen. Und
-//     weil maskierte Anfragen, die sich nur in Namen unterscheiden, identisch
-//     werden — die Pseudonymisierung HEBT die Trefferquote.
-//
-// DREI EIGENSCHAFTEN, die nicht verhandelbar sind:
-//
-// 1. **Der Schluessel traegt die Partition.** Ein Cache, der nur ueber den
-//    Prompt schluesselt, spielt die Antwort eines Berechtigten an einen
-//    Unberechtigten aus. Auch die semantische Suche laeuft ausschliesslich
-//    innerhalb einer Partition.
-// 2. **Abgelegt wird die MASKIERTE Antwort.** Sie enthaelt Platzhalter, keine
-//    Klardaten. Ein spaeterer Aufrufer loest sie mit SEINER Zuordnung auf und
-//    sieht seine eigenen Daten — nie die des Vorgaengers. Wuerde hier die
-//    de-maskierte Antwort landen, waere der Cache ein PII-Leck zwischen
-//    Nutzern derselben Partition.
-// 3. **Entitaeten-Waechter vor Aehnlichkeit.** „Umsatz Q3" und „Umsatz Q4"
-//    liegen im Einbettungsraum dicht beieinander und brauchen verschiedene
-//    Antworten. Weichen Zahlen oder Platzhalter ab, gibt es keinen Treffer —
-//    unabhaengig von der Kosinus-Aehnlichkeit.
+// Invariants:
+// 1. The key carries the partition and the semantic search stays within it, so
+//    a response never reaches a caller with different permissions.
+// 2. The masked response is stored. Each caller resolves the placeholders with
+//    its own mapping; an unmasked entry would leak PII within a partition.
+// 3. The entity guard runs before similarity: "revenue Q3" and "revenue Q4"
+//    are close in embedding space but must not answer each other.
 
-// MARK: - Schluessel
+// MARK: - Key
 
-/// Exakter Cache-Schluessel.
-///
-/// Traegt den kanonischen Text vollstaendig statt eines Hashes: ein Hash
-/// koennte kollidieren, und eine Kollision hiesse, einem Aufrufer die Antwort
-/// auf eine fremde Frage auszuliefern. Der Speicher ist ueber `maxEntries`
-/// gedeckelt, der Text ist maskiert — der Preis ist tragbar.
+/// Exact cache key. Holds the full canonical text instead of a hash, because
+/// a collision would deliver the answer to someone else's question.
 public struct CacheKey: Hashable, Sendable {
     public let partition: String
     public let model: String
@@ -46,13 +28,10 @@ public struct CacheKey: Hashable, Sendable {
     public let temperature: Double?
     public let maxTokens: Int?
 
-    /// Baut den Schluessel aus der bereits maskierten Anfrage.
-    ///
-    /// Rollen gehen mit in den Text ein, getrennt durch Steuerzeichen: sonst
-    /// ergaeben `system:"a" user:"b"` und `user:"a\nb"` denselben Schluessel.
-    /// Die Trenner koennen im Inhalt nicht vorkommen — die Sanitisierung der
-    /// Injection-Stufe entfernt alle C0-Steuerzeichen ausser Tab und Umbruch,
-    /// und der Schluessel entsteht erst danach.
+    /// Builds the key from the already masked request. Roles are part of the
+    /// text, so `system:"a" user:"b"` and `user:"a\nb"` differ. The separator
+    /// control characters cannot occur in the content: the injection stage
+    /// strips C0 controls (except tab and newline) before the key is built.
     public init(partition: String, request: ChatRequest) {
         self.partition = partition
         self.model = request.model
@@ -63,8 +42,8 @@ public struct CacheKey: Hashable, Sendable {
             .joined(separator: "\u{1E}")
     }
 
-    /// Feldweise — fuer den Wiederanlauf aus einem Abzug, wo die Anfrage nicht
-    /// mehr vorliegt, sondern nur noch ihr kanonischer Text.
+    /// Memberwise, for restoring from a snapshot that holds only the
+    /// canonical text.
     public init(partition: String, model: String, prompt: String,
                 temperature: Double?, maxTokens: Int?) {
         self.partition = partition
@@ -75,34 +54,22 @@ public struct CacheKey: Hashable, Sendable {
     }
 }
 
-// MARK: - Entitaeten
+// MARK: - Entities
 
-/// Zahlen, Platzhalter und Eigennamen einer Anfrage — der Waechter gegen
-/// semantische Beinahe-Treffer.
+/// Numbers, placeholders and proper names of a request, the guard against
+/// false semantic hits.
 public struct EntitySignature: Hashable, Sendable {
     public let terms: Set<String>
 
     public init(terms: Set<String>) { self.terms = terms }
 
-    /// Sammelt drei Arten von Begriffen:
+    /// Collects placeholders (`[Person-1]`), anything containing a digit
+    /// (Q3, 2026, 42) and capitalized words minus function words.
     ///
-    ///   1. gesetzte Platzhalter (`[Person-1]`),
-    ///   2. alles mit einer Ziffer (Q3, 2026, 42),
-    ///   3. grossgeschriebene Woerter, abzueglich Funktionswoerter.
-    ///
-    /// Punkt 3 kam nach: mit Ziffern allein hatten „Umsatz Nord" und
-    /// „Umsatz Sued" dieselbe Signatur, lagen im Einbettungsraum dicht
-    /// beieinander und haetten sich gegenseitig beantwortet — genau der
-    /// Fehler, gegen den der Waechter steht. DECISIONS verlangt ausdruecklich
-    /// auch Eigennamen.
-    ///
-    /// Im Deutschen ist jedes Substantiv grossgeschrieben, die Signatur ist
-    /// damit ungefaehr die Menge der Inhaltswoerter. Das macht den Waechter
-    /// streng: verschiedene Substantive heissen kein Treffer. Diese Richtung
-    /// ist die richtige — ein verpasster Treffer kostet einen Modellaufruf,
-    /// ein falscher liefert eine falsche Antwort. Die Umformulierungen, die
-    /// die semantische Stufe fangen soll (Wortstellung, Hoeflichkeitsfloskeln,
-    /// Fuellwoerter), lassen die Inhaltswoerter ohnehin stehen.
+    /// Capitalized words keep "revenue North" and "revenue South" apart. In
+    /// German every noun is capitalized, which makes the guard strict. That
+    /// is the right direction: a missed hit costs a model call, a false hit
+    /// delivers a wrong answer.
     public static func of(_ text: String) -> EntitySignature {
         let range = NSRange(text.startIndex..., in: text)
         var terms = Set<String>()
@@ -115,19 +82,17 @@ public struct EntitySignature: Hashable, Sendable {
         return EntitySignature(terms: terms)
     }
 
-    /// Reihenfolge zaehlt: die Ziffern-Alternative steht vor der
-    /// Grossschreibungs-Alternative, sonst faenge letztere „Q" aus „Q3".
+    /// Order matters: the digit alternative precedes the capitalized-word
+    /// alternative, which would otherwise match only "Win" in "Win11".
     private static let entityRegex = try! NSRegularExpression(
         pattern: #"\[[A-Za-z]+-\d+\]|[\p{L}]*\d[\p{L}\d]*|\p{Lu}[\p{L}]+"#)
 
-    /// Woerter, die nur wegen des Satzanfangs grossgeschrieben sind und keine
-    /// Entitaet bezeichnen. Ohne sie unterschieden sich „Was ist Routing?" und
-    /// „Erklaere Routing" in der Signatur, und die semantische Stufe liefe leer.
-    ///
-    /// Wie beim Regelkatalog: Deutsch und Englisch: andere Sprachen brauchen
-    /// eigene Listen.
+    /// Words that are capitalized only at the start of a sentence and name no
+    /// entity. Without the list, "What is Routing?" and "Explain Routing"
+    /// would get different signatures. German and English only; other
+    /// languages need their own lists.
     static let functionWords: Set<String> = [
-        // Deutsch — Fragewoerter, Aufforderungen, Artikel, Pronomen
+        // German: question words, imperatives, articles, pronouns
         "was", "wie", "warum", "wieso", "weshalb", "wer", "wen", "wem", "wann",
         "wo", "woher", "wohin", "welche", "welcher", "welches", "welchen", "welchem",
         "bitte", "erklaere", "erkläre", "erklaer", "erklär", "nenne", "nenn",
@@ -141,7 +106,7 @@ public struct EntitySignature: Hashable, Sendable {
         "mich", "dir", "dich", "uns", "euch", "man",
         "in", "an", "auf", "fuer", "für", "mit", "von", "zu", "bei", "aus",
         "ueber", "über", "unter", "nach", "vor", "ohne", "durch",
-        // Englisch
+        // English
         "what", "how", "why", "who", "whom", "when", "where", "which",
         "please", "explain", "tell", "show", "give", "describe", "list",
         "write", "summarize", "summarise", "compare",
@@ -153,37 +118,30 @@ public struct EntitySignature: Hashable, Sendable {
     ]
 }
 
-// MARK: - Betriebsparameter
+// MARK: - Operating parameters
 
 public struct SemanticCachePolicy: Sendable, Equatable {
-    /// Default AUS — wie jede Expositions-Entscheidung ein Opt-in.
+    /// Off by default (opt-in).
     public var enabled: Bool
-    /// Lebensdauer eines Eintrags.
+    /// Lifetime of an entry in seconds.
     public var timeToLive: TimeInterval
-    /// Obergrenze der Eintraege; darueber wird der aelteste Zugriff verdraengt.
+    /// Global cap; beyond it the least recently used entry is evicted.
     public var maxEntries: Int
-    /// Obergrenze JE PARTITION. `0` heisst: keine.
-    ///
-    /// Ohne sie ist der globale Deckel ein Hebel zwischen Mandanten: wer viel
-    /// schreibt, verdraengt die Eintraege aller anderen und macht deren Cache
-    /// wertlos, ohne je ihre Daten zu sehen. Das ist kein Datenleck, aber ein
-    /// Verfuegbarkeitsproblem — und der Deckel je Partition ist die Antwort
-    /// darauf, dieselbe Ueberlegung wie beim Rate-Guard.
+    /// Cap per partition, `0` for none. Without it a tenant that writes a
+    /// lot evicts everyone else's entries (an availability problem, not a
+    /// data leak).
     public var maxEntriesPerPartition: Int
-    /// Ab dieser Kosinus-Aehnlichkeit gilt ein Eintrag als semantischer
-    /// Treffer. Bewusst hoch: ein falscher Treffer ist eine falsche Antwort.
+    /// Minimum cosine similarity for a semantic hit. Deliberately high: a
+    /// false hit is a wrong answer.
     public var similarityThreshold: Double
-    /// Oberhalb dieser Temperatur wird nicht gecacht — wer Varianz anfordert,
-    /// soll sie bekommen.
+    /// Requests above this temperature are not cached: the caller asked for
+    /// variance.
     public var maxTemperature: Double
-    /// So viele Embedder-Fehlschlaege in Folge schalten die semantische Stufe
-    /// ab. Der Embedder ist die einzige Netz-Abhaengigkeit im Anfragepfad:
-    /// haengt er, statt zu sterben, zahlt sonst JEDE cachebare Anfrage sein
-    /// Zeitlimit, bevor sie in den Fehltreffer faellt — der Cache macht das
-    /// Gateway dann langsamer statt schneller.
+    /// Consecutive embedder failures that switch off the semantic stage.
+    /// Otherwise a hanging embedder would cost every cacheable request its
+    /// timeout before the miss.
     public var embedderFailureThreshold: Int
-    /// So lange bleibt die semantische Stufe danach aus. Der exakte Treffer
-    /// laeuft die ganze Zeit weiter — er braucht keinen Embedder.
+    /// Seconds the semantic stage then stays off. Exact hits keep working.
     public var embedderCooldown: TimeInterval
 
     public init(enabled: Bool = false,
@@ -205,24 +163,20 @@ public struct SemanticCachePolicy: Sendable, Equatable {
     }
 
     public static let standard = SemanticCachePolicy()
-    /// Eingeschaltet mit den Standardwerten.
+    /// Enabled with the default values.
     public static let on = SemanticCachePolicy(enabled: true)
 }
 
-// MARK: - Cachebarkeit
+// MARK: - Cacheability
 
 public enum CacheEligibility {
 
-    /// Darf diese Anfrage ueberhaupt in den Cache?
+    /// Decides whether a request may use the cache. Excluded are:
     ///
-    /// Drei Ausschluesse nach DECISIONS, jeder mit eigenem Grund:
-    ///
-    ///   - **Tool-Nachrichten**: der Inhalt stammt aus einem Werkzeuglauf und
-    ///     gilt nur fuer diesen einen Vorgang.
-    ///   - **Hohe Temperatur**: ausdruecklich angeforderte Varianz.
-    ///     Fehlt die Angabe, gilt die Anfrage als cachebar — wer nichts sagt,
-    ///     fordert keine Varianz an, sondern nimmt, was kommt.
-    ///   - **Zeitbezug**: „was ist heute" hat morgen eine andere Antwort.
+    ///   - Tool messages: the content is valid for that one tool run only.
+    ///   - High temperature: variance was requested. A request without a
+    ///     temperature counts as cacheable.
+    ///   - Time references: "what is today" has a different answer tomorrow.
     public static func isCacheable(_ request: ChatRequest,
                                    policy: SemanticCachePolicy) -> Bool {
         guard policy.enabled else { return false }
@@ -239,8 +193,8 @@ public enum CacheEligibility {
         return timeRegex.firstMatch(in: text, range: range) != nil
     }
 
-    /// Deutsche und englische Zeitbezuege. Wie beim Regelkatalog gilt: andere
-    /// Sprachen brauchen eigene Muster.
+    /// German and English time references; other languages need their own
+    /// patterns.
     private static let timeRegex = try! NSRegularExpression(
         pattern: #"\b(heute|jetzt|gerade|aktuell|aktuelle[nrs]?|derzeit|momentan|"#
             + #"gestern|morgen|soeben|neueste[nrs]?|letzte[nrs]?\s+(woche|monat|jahr)|"#
@@ -250,14 +204,13 @@ public enum CacheEligibility {
         options: [.caseInsensitive])
 }
 
-// MARK: - Der Cache
+// MARK: - Cache
 
 public actor SemanticCache {
 
-    /// Was zu einer Anfrage abgelegt wird.
     struct Entry {
         let key: CacheKey
-        /// MASKIERT. Siehe Kopfkommentar, Punkt 2.
+        /// Masked. See invariant 2 in the file header.
         let response: ChatResponse
         let embedding: [Double]?
         let entities: EntitySignature
@@ -265,21 +218,20 @@ public actor SemanticCache {
         var lastUsed: UInt64
     }
 
-    /// Warum ein Treffer zustande kam — fuer Metrik und Tests.
+    /// How a hit came about, for metrics and tests.
     public enum HitKind: String, Sendable {
         case exact
         case semantic
     }
 
     public struct Hit: Sendable {
-        /// Die maskierte Antwort. Der Aufrufer de-maskiert mit SEINER Session.
+        /// Masked; the caller unmasks it with its own session.
         public let response: ChatResponse
         public let kind: HitKind
     }
 
-    /// `nonisolated`, weil unveraenderlich: die Pipeline liest Schwellen und
-    /// Cachebarkeit ohne Actor-Sprung, und der Actor bleibt fuer die Eintraege
-    /// zustaendig.
+    /// `nonisolated` because it is immutable: the pipeline reads it without
+    /// an actor hop.
     public nonisolated let policy: SemanticCachePolicy
     private var entries: [CacheKey: Entry] = [:]
     private var clock: UInt64 = 0
@@ -291,26 +243,23 @@ public actor SemanticCache {
 
     public func count() -> Int { entries.count }
 
-    /// Eintraege einer Partition — fuer Betrieb und Tests der Quote.
+    /// Number of entries in a partition, for operations and quota tests.
     public func count(partition: String) -> Int {
         entries.keys.filter { $0.partition == partition }.count
     }
 
-    /// Darf diese Anfrage in den Cache? Prueft gegen die eigene Policy, damit
-    /// der Aufrufer sie nicht kennen muss.
+    /// Checks cacheability against the cache's own policy.
     public nonisolated func isCacheable(_ request: ChatRequest) -> Bool {
         CacheEligibility.isCacheable(request, policy: policy)
     }
 
     // MARK: Lookup
 
-    /// Zweistufig: erst exakt, dann semantisch.
+    /// Looks up a response in two stages: exact first, then semantic.
     ///
     /// - Parameters:
-    ///   - embedding: Vektor der Anfrage, oder `nil`. Ohne Vektor entfaellt die
-    ///     zweite Stufe — der Cache arbeitet dann rein exakt.
-    ///   - entities: Signatur der Anfrage; muss bei semantischen Treffern
-    ///     uebereinstimmen.
+    ///   - embedding: Vector of the request; `nil` skips the semantic stage.
+    ///   - entities: Signature of the request; must match for a semantic hit.
     public func lookup(key: CacheKey,
                        embedding: [Double]?,
                        entities: EntitySignature,
@@ -319,8 +268,7 @@ public actor SemanticCache {
         expire(now: now)
         stats.lookups += 1
 
-        // Stufe 1 — exakt. Der Schluessel enthaelt die Partition, damit kann
-        // dieser Treffer die Grenze nicht verletzen.
+        // Stage 1, exact. The key contains the partition, so the hit stays in it.
         if let entry = entries[key] {
             clock += 1
             entries[key]?.lastUsed = clock
@@ -328,16 +276,13 @@ public actor SemanticCache {
             return Hit(response: entry.response, kind: .exact)
         }
 
-        // Stufe 2 — semantisch. NUR innerhalb derselben Partition und nur bei
-        // gleichem Modell: ein anderes Modell antwortet anders, auch auf
-        // dieselbe Frage.
+        // Stage 2, semantic. Same partition and same model only: another
+        // model answers the same question differently.
         guard let embedding else { stats.misses += 1; return nil }
         var best: (key: CacheKey, entry: Entry, score: Double)?
         for (candidateKey, entry) in entries
         where candidateKey.partition == key.partition && candidateKey.model == key.model {
-            // Waechter VOR der Aehnlichkeit: abweichende Zahlen oder
-            // Platzhalter schliessen den Treffer aus, egal wie nah der Vektor
-            // liegt.
+            // Entity guard first: it overrides any similarity score.
             guard entry.entities == entities else { continue }
             guard let candidateVector = entry.embedding,
                   let score = VectorMath.cosineSimilarity(embedding, candidateVector),
@@ -355,18 +300,16 @@ public actor SemanticCache {
 
     // MARK: Store
 
-    /// Legt eine MASKIERTE Antwort ab.
-    ///
-    /// Der Aufrufer ist dafuer verantwortlich, dass `response` noch Platzhalter
-    /// traegt — de-maskiert abgelegt waere der Cache ein PII-Leck zwischen
-    /// Nutzern derselben Partition.
+    /// Stores a masked response. The caller must ensure `maskedResponse`
+    /// still carries placeholders; an unmasked entry would leak PII between
+    /// users of the same partition.
     public func store(key: CacheKey,
                       maskedResponse: ChatResponse,
                       embedding: [Double]?,
                       entities: EntitySignature,
                       now: Date = Date()) {
         guard policy.enabled else { return }
-        // Eine leere Antwort ist kein Ergebnis, sondern ein Fehlschlag.
+        // An empty response is a failure, not a result.
         guard !maskedResponse.content.isEmpty else { return }
 
         expire(now: now)
@@ -377,29 +320,24 @@ public actor SemanticCache {
         evictIfNeeded(partition: key.partition)
     }
 
-    // MARK: - Invalidierung
+    // MARK: - Invalidation
     //
-    // Der Cache haelt Antworten eines Modells zu einem Wissensstand. Aendert
-    // sich einer von beiden — neues Modell, neu geladene Wissensbasis,
-    // zurueckgezogene Freigabe eines Mandanten — sind die Eintraege nicht
-    // abgelaufen, sondern FALSCH. Die Frist hilft dagegen nicht: sie ist ein
-    // Zeitmass, kein Ereignis. Deshalb drei gezielte Griffe.
+    // When the model or its knowledge changes (new model version, reloaded
+    // knowledge base, revoked tenant permission), entries are wrong rather
+    // than expired, and the TTL does not help.
 
     public func removeAll() {
         stats.invalidations += entries.count
         entries.removeAll()
     }
 
-    /// Wirft alles einer Partition weg — der Griff fuer „Mandant hat seine
-    /// Berechtigung verloren" und fuer jeden Zweifel an der Abgrenzung.
+    /// Drops a partition, e.g. after a tenant lost a permission.
     @discardableResult
     public func invalidate(partition: String) -> Int {
         remove { $0.partition == partition }
     }
 
-    /// Wirft alles zu einem Modell weg — der Griff fuer „Modellversion
-    /// gewechselt". Antworten eines abgeloesten Modells sind nicht alt,
-    /// sondern von jemand anderem.
+    /// Drops all entries of a model, e.g. after a model version change.
     @discardableResult
     public func invalidate(model: String) -> Int {
         remove { $0.model == model }
@@ -417,31 +355,23 @@ public actor SemanticCache {
         return doomed.count
     }
 
-    // MARK: - Metrik
+    // MARK: - Metrics
 
-    /// Zaehlerstand. Die Trefferquote ist die einzige Zahl, an der sich
-    /// entscheidet, ob der Cache seinen Preis wert ist — sie zu schaetzen
-    /// hiesse, den Kostenhebel im Dunkeln zu betreiben.
+    /// Current counters; the hit rate shows whether the cache is worth its cost.
     public func statistics() -> CacheStatistics { stats }
 
     public func resetStatistics() { stats = CacheStatistics() }
 
-    // MARK: - Persistenz-Naht
+    // MARK: - Persistence extension point
     //
-    // Der Cache haelt seine Eintraege im Speicher, und dabei bleibt es. Was
-    // hier fehlt, ist bewusst nicht gebaut: eine Bibliothek, die selbst auf
-    // Platte schreibt, entscheidet ueber Ablageort, Verschluesselung und
-    // Loeschfristen des Betreibers mit — dieselbe Ueberlegung wie bei
-    // `QuarantineSink` und `PayloadScanner`.
-    //
-    // ZU BEDENKEN, bevor jemand `snapshot()` auf Platte legt: der Inhalt ist
-    // nur dann platzhalterbehaftet, wenn eine PII-Stufe konfiguriert ist. Ohne
-    // sie stehen dort rohe Modellantworten. Ein Abzug ist damit ein
-    // Daten-in-Ruhe-Problem und braucht dieselbe Behandlung wie die
-    // Quarantaene: Frist, Zugriffsschutz, bewusste Entscheidung.
+    // The cache itself stays in memory; storage location, encryption and
+    // retention are the operator's decisions. Before writing `snapshot()` to
+    // disk, note that entries carry placeholders only if a PII stage is
+    // configured. Without one they are raw model responses, so a snapshot
+    // needs the same care as the quarantine: retention and access control.
 
-    /// Abzug des Bestands. Vektoren gehen mit, sonst faellt der Wiederanlauf
-    /// auf die exakte Stufe zurueck, bis jeder Eintrag neu eingebettet ist.
+    /// Snapshot of all entries, including the vectors, so that a restored
+    /// cache can serve semantic hits right away.
     public func snapshot() -> CacheSnapshot {
         CacheSnapshot(entries: entries.values.map {
             CacheSnapshot.Item(partition: $0.key.partition, model: $0.key.model,
@@ -452,11 +382,10 @@ public actor SemanticCache {
         })
     }
 
-    /// Spielt einen Abzug ein. Abgelaufene Eintraege werden dabei fallen
-    /// gelassen, nicht mit neuem Datum wiederbelebt — sonst verlaengerte ein
-    /// Neustart jede Frist.
+    /// Loads a snapshot. Expired entries are dropped, not revived with a new
+    /// date, so a restart does not extend any TTL.
     ///
-    /// - Returns: Anzahl der uebernommenen Eintraege.
+    /// - Returns: Number of entries taken over.
     @discardableResult
     public func restore(_ snapshot: CacheSnapshot, now: Date = Date()) -> Int {
         var taken = 0
@@ -476,7 +405,7 @@ public actor SemanticCache {
         return taken
     }
 
-    // MARK: Verdraengung
+    // MARK: Eviction
 
     private func expire(now: Date) {
         guard policy.timeToLive > 0 else { return }
@@ -485,13 +414,9 @@ public actor SemanticCache {
         stats.expirations += before - entries.count
     }
 
-    /// Verdraengt den am laengsten nicht genutzten Eintrag, bis beide Grenzen
-    /// halten. Ohne Deckel waere der Cache ein Speicherleck mit Ansage.
-    ///
-    /// Die Partition zuerst: waere es umgekehrt, koennte der globale Deckel
-    /// fremde Eintraege wegwerfen, um Platz fuer eine Partition zu schaffen,
-    /// die ihr eigenes Kontingent gerade ueberzieht — genau der
-    /// Nachbarschaftsschaden, gegen den `maxEntriesPerPartition` steht.
+    /// Evicts least recently used entries until both limits hold. The
+    /// partition limit comes first, so that a partition over its quota cannot
+    /// push out other partitions' entries through the global cap.
     private func evictIfNeeded(partition: String?) {
         if let partition, policy.maxEntriesPerPartition > 0 {
             evict(limit: policy.maxEntriesPerPartition) { $0.partition == partition }
@@ -517,11 +442,9 @@ public actor SemanticCache {
     }
 }
 
-// MARK: - Zaehler
+// MARK: - Counters
 
-/// Betriebszahlen des Caches. Reine Zaehler, kein Inhalt — dieselbe Linie wie
-/// beim `AuditEvent`: eine Metrik, die Prompts traegt, ist ein Leck mit
-/// Dashboard.
+/// Counters only, no content: a metric that carries prompts is a leak.
 public struct CacheStatistics: Sendable, Equatable, Codable {
     public var lookups = 0
     public var exactHits = 0
@@ -536,17 +459,17 @@ public struct CacheStatistics: Sendable, Equatable, Codable {
 
     public var hits: Int { exactHits + semanticHits }
 
-    /// Anteil der Anfragen, die ohne Modellaufruf beantwortet wurden.
-    /// `nil` bei null Abfragen — 0 % waere hier eine Behauptung ueber nichts.
+    /// Share of lookups answered without a model call, `nil` if there were none.
     public var hitRate: Double? {
         guard lookups > 0 else { return nil }
         return Double(hits) / Double(lookups)
     }
 }
 
-// MARK: - Abzug
+// MARK: - Snapshot
 
-/// Serialisierbarer Bestand des Caches. Siehe die Warnung an `snapshot()`.
+/// Serializable contents of the cache. Read the persistence note at
+/// `SemanticCache.snapshot()` before writing it to disk.
 public struct CacheSnapshot: Sendable, Codable {
     public struct Item: Sendable, Codable {
         public let partition: String

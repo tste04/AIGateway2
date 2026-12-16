@@ -4,27 +4,21 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Abwaerts-Naht
+// MARK: - Downstream interface
 //
-// Im Zielbild liegt unter dem Gateway die Policy Engine. Beide Betriebsarten
-// existieren: `ProviderDownstream` reicht direkt an einen Modellanbieter
-// weiter (Alleinbetrieb), `StageDownstream` an die naechste Stufe der Kette.
-// Der Antwortpfad kennt den Unterschied nicht — genau dafuer ist diese Naht da.
+// `ProviderDownstream` forwards to a model provider (proxy mode),
+// `StageDownstream` to the next stage of the chain (stage mode). The response
+// path does not see the difference.
 //
-// Der Strom liefert bewusst nur TEXT-Zuwaechse. Rahmung und Dialekt des Ziels
-// gehoeren der Implementierung, De-Maskierung und ausgehende Rahmung bleiben
-// beim Aufrufer — sonst muesste jede Implementierung die Maskierung kennen,
-// und die Klammer waere nicht mehr an einer Stelle geschlossen.
+// The stream delivers text deltas only. Unmasking and outgoing framing stay
+// with the caller, so the masking round trip is closed in one place.
 
-/// Was das Gateway nach unten reicht.
-///
-/// Traegt die MASKIERTE Anfrage plus das Ergebnis der Firewall — nie den
-/// Rohtext. Dasselbe Prinzip wie bei `AuditEvent`: die naechste Stufe braucht
-/// die Bewertung, nicht das Beweisstueck.
+/// What the gateway hands downstream: the masked request and the firewall
+/// result, never the raw text.
 public struct GatewayHandoff: Sendable {
     public let correlationID: String
     public let principal: Principal
-    /// Maskiert und bereinigt — das, was ein Modell sehen darf.
+    /// Masked and sanitized: what a model is allowed to see.
     public let request: ChatRequest
     public let disposition: Disposition
     public let riskScore: Double
@@ -42,23 +36,20 @@ public struct GatewayHandoff: Sendable {
 }
 
 public protocol Downstream: Sendable {
-    /// Einmalige Antwort.
+    /// Sends the request and returns the complete response.
     func send(_ handoff: GatewayHandoff) async throws -> ChatResponse
 
-    /// Antwortstrom. `onDelta` bekommt Text-Zuwaechse, bereits aus der Rahmung
-    /// des Ziels geloest — und wird aus einem Hintergrund-Thread aufgerufen.
-    ///
-    /// Liefert den gemeldeten Token-Verbrauch, sofern das Ziel einen meldet.
-    /// Bei der Einmal-Antwort steckt er in `ChatResponse.usage`; im Strom
-    /// kommt er verstreut und muss eingesammelt werden.
+    /// Streams the response. `onDelta` receives text deltas without the
+    /// target's framing and is called from a background thread.
+    /// Returns the token usage if the target reports one.
     @discardableResult
     func stream(_ handoff: GatewayHandoff,
                 onDelta: @escaping @Sendable (String) -> Void) async throws -> TokenUsage?
 }
 
-// MARK: - Ziel: ein Modellanbieter
+// MARK: - Target: a model provider
 
-/// Reicht direkt an einen Provider weiter — der Alleinbetrieb.
+/// Forwards directly to a provider (proxy mode).
 public struct ProviderDownstream: Downstream {
 
     private let dialect: ProviderAdapter
@@ -91,8 +82,7 @@ public struct ProviderDownstream: Downstream {
         var request = handoff.request
         request.stream = true
 
-        // Eigener Name statt `self.dialect` im Rueckruf: der Strom-Callback ist
-        // `@Sendable`, und was er anfasst, soll hier sichtbar gebunden sein.
+        // Bound locally to make explicit what the `@Sendable` callback reaches.
         let target = dialect
         let body = try target.encodeRequest(request)
         let events = Self.collector(for: target)
@@ -104,16 +94,14 @@ public struct ProviderDownstream: Downstream {
         ) { data in
             for text in events.consume(data) { onDelta(text) }
         }
-        // Ein In-Band-Fehler des Providers ({"error":…} bei HTTP 200) wird
-        // nach dem Strom-Ende geworfen — dieselbe Linie wie StageDownstream.
-        // Ohne das saehe der leere Strom wie eine vollstaendige Antwort aus.
+        // An in-band provider error (`{"error": ...}` with HTTP 200) is thrown
+        // after the stream ends; otherwise an empty stream would look complete.
         if let failure = events.pendingFailure() { throw failure }
         return events.reportedUsage()
     }
 
-    /// Der Leser der Provider-Seite: was ein Ereignis bedeutet, weiss der
-    /// Dialekt. `internal`, damit die Chunk-Grenzen-Tests genau den Leser
-    /// fahren, der im Betrieb laeuft.
+    /// The provider-side reader. `internal` so the chunk-boundary tests run
+    /// the reader used in production.
     static func collector(for dialect: ProviderAdapter) -> StreamCollector {
         StreamCollector(framing: dialect.framing) { payload in
             StreamCollector.Event(
@@ -124,20 +112,13 @@ public struct ProviderDownstream: Downstream {
     }
 }
 
-/// Ereignis-Zerlegung ueber Chunk-Grenzen hinweg, gemeinsam fuer beide
-/// Abwaerts-Ziele. Der Rueckruf kommt aus einem Hintergrund-Thread und
-/// `EventStreamParser` ist ein mutierender Wert — deshalb gekapselt und
-/// gesperrt.
-///
-/// Was eine Nutzlast BEDEUTET, entscheidet der mitgegebene Leser: die
-/// Provider-Seite fragt ihren Dialekt, die Stufen-Seite liest das kanonische
-/// NDJSON. Vorher waren das zwei fast identische Klassen, die nur in dieser
-/// einen Frage auseinandergingen — und die Streaming-Fehler dieser Schicht
-/// haetten in beiden gefixt werden muessen.
+/// Splits a stream into events across chunk boundaries for both downstream
+/// targets; the supplied reader decides what a payload means. A locked class
+/// because the callback arrives on a background thread and
+/// `EventStreamParser` is a mutating value.
 final class StreamCollector: @unchecked Sendable {
 
-    /// Was ein Leser aus einer Nutzlast zieht. Ein Ereignis kann Text tragen,
-    /// Verbrauch, einen Fehler — oder nichts von alledem.
+    /// What a reader extracts from a payload; every field is optional.
     struct Event {
         var delta: String?
         var usage: TokenUsage?
@@ -185,10 +166,8 @@ final class StreamCollector: @unchecked Sendable {
         return usage
     }
 
-    /// Ein im Strom gemeldeter Fehler. Wird gemerkt statt geworfen, weil der
-    /// Rueckruf nicht werfen kann — der Aufrufer prueft nach dem Strom-Ende
-    /// und wirft dann; still verschluckt saehe der Abbruch fuer den Client
-    /// wie eine vollstaendige Antwort aus.
+    /// A failure reported inside the stream. Stored rather than thrown because
+    /// the callback cannot throw; the caller checks it after the stream ends.
     func pendingFailure() -> GatewayServerError? {
         lock.lock(); defer { lock.unlock() }
         return failure

@@ -8,19 +8,15 @@ import Darwin
 import Glibc
 #endif
 
-// MARK: - Minimaler HTTP/1.1-Server auf POSIX-Sockets
+// MARK: - Minimal HTTP/1.1 server on POSIX sockets
 //
-// Bewusst klein und ohne Abhaengigkeiten. Was er NICHT tut, ist Absicht:
-//
-// - **Kein TLS.** Ein handgeschriebener TLS-Stack waere das groesste Risiko im
-//   ganzen Projekt. Der Server bindet per Default auf Loopback; Terminierung
-//   uebernimmt ein Reverse Proxy davor. Wer `loopbackOnly: false` setzt,
-//   uebernimmt die Verantwortung fuer die Absicherung davor.
-// - **Kein Keep-Alive.** Eine Anfrage je Verbindung, danach schliessen. Spart
-//   den halben Zustandsautomaten; der Durchsatz eines Gateways haengt ohnehin
-//   am Modell, nicht am Socket.
-// - **Kein chunked Request-Body.** Nur `Content-Length`. Alle drei
-//   Provider-Clients senden so.
+// Small and dependency-free. The omissions are intentional:
+// - No TLS: a hand-written TLS stack would be the largest risk in the project.
+//   The server binds to loopback by default and a reverse proxy terminates TLS.
+//   With `loopbackOnly: false` the operator has to secure the front.
+// - No keep-alive: one request per connection. Throughput is bound by the
+//   model, not by the socket.
+// - No chunked request bodies, only `Content-Length`.
 
 public struct HTTPRequest: Sendable {
     public let method: String
@@ -33,12 +29,9 @@ public struct HTTPRequest: Sendable {
     }
 }
 
-/// Schreibseite einer Antwort. Genau EINE der beiden Betriebsarten verwenden:
-/// entweder `respond`, oder `beginStream`/`writeChunk`/`endStream`.
-///
-/// Als Naht geschnitten, damit `GatewayService` gegen eine Attrappe testbar
-/// ist — der Pfad Firewall -> Downstream -> De-Maskierung war sonst nur mit
-/// echten Sockets erreichbar und blieb deshalb ungetestet.
+/// Write side of a response. Use exactly one mode: `respond`, or
+/// `beginStream`/`writeChunk`/`endStream`. It is a protocol so that tests can
+/// drive `GatewayService` without sockets.
 public protocol HTTPResponder: AnyObject, Sendable {
     func respond(status: Int, contentType: String, body: Data, extraHeaders: [String: String])
     func beginStream(contentType: String, extraHeaders: [String: String])
@@ -58,7 +51,7 @@ public extension HTTPResponder {
     }
 }
 
-/// Die Socket-Implementierung der Schreibseite.
+/// Socket implementation of `HTTPResponder`.
 public final class HTTPConnection: HTTPResponder, @unchecked Sendable {
 
     private let fd: Int32
@@ -82,9 +75,8 @@ public final class HTTPConnection: HTTPResponder, @unchecked Sendable {
         closed = true
     }
 
-    /// Beginnt einen Antwortstrom. Ohne `Content-Length` — das Ende ist der
-    /// Verbindungsschluss, was HTTP/1.1 mit `Connection: close` ausdruecklich
-    /// erlaubt und jeder SSE-Client versteht.
+    /// Begins a response stream without `Content-Length`. The stream ends when
+    /// the connection closes, which HTTP/1.1 allows with `Connection: close`.
     public func beginStream(contentType: String, extraHeaders: [String: String] = [:]) {
         lock.lock(); defer { lock.unlock() }
         guard !closed, !streaming else { return }
@@ -97,8 +89,7 @@ public final class HTTPConnection: HTTPResponder, @unchecked Sendable {
         _ = Self.writeAll(fd, Data(head.utf8))
     }
 
-    /// Schreibt ein Bruchstueck. Gibt `false` zurueck, wenn die Gegenseite weg
-    /// ist — der Aufrufer sollte dann aufhoeren zu produzieren.
+    /// Writes a chunk. Returns `false` if the peer is gone.
     @discardableResult
     public func writeChunk(_ text: String) -> Bool {
         lock.lock(); defer { lock.unlock() }
@@ -162,12 +153,11 @@ public final class HTTPServer: @unchecked Sendable {
     private let port: UInt16
     private let loopbackOnly: Bool
     private let maxBodyBytes: Int
-    /// Lese-Timeout je Socket. Ohne ihn haelt ein Client, der den Rumpf nie
-    /// zu Ende sendet, seinen Verbindungs-Thread unbegrenzt (Slow-Body).
+    /// Socket read timeout in seconds. Guards against clients that never finish
+    /// sending the body.
     private let readTimeoutSeconds: Int
-    /// Deckel fuer gleichzeitige Verbindungen. Thread-per-Connection ohne
-    /// Limit hiesse: N langsame Clients binden N Threads. Ueber dem Deckel
-    /// wird sofort mit 503 abgewiesen, statt einen Thread zu starten.
+    /// Cap on concurrent connections, each of which holds a thread. Above the
+    /// cap a connection is rejected with 503.
     private let maxConcurrentConnections: Int
     private let handler: Handler
     private var listenFD: Int32 = -1
@@ -188,9 +178,9 @@ public final class HTTPServer: @unchecked Sendable {
         self.handler = handler
     }
 
-    /// Bindet und startet die Annahme-Schleife in einem eigenen Thread.
+    /// Binds the socket and starts the accept loop on its own thread.
     public func start() throws {
-        // Ein geschlossener Socket der Gegenseite darf den Prozess nicht toeten.
+        // A peer closing its socket must not kill the process.
         signal(SIGPIPE, SIG_IGN)
 
         #if canImport(Darwin)
@@ -236,11 +226,9 @@ public final class HTTPServer: @unchecked Sendable {
         Thread.detachNewThread { [weak self] in self?.acceptLoop() }
     }
 
-    // `running` und `listenFD` werden vom Accept-Thread gelesen und vom
-    // Aufrufer-Thread (stop) geschrieben — beide Zugriffe liegen unter
-    // `stateLock`, sonst ist es ein Data Race (unter striktem Swift-6-Checking
-    // ein Fehler). Der blockierende `accept` laeuft ausserhalb der Sperre auf
-    // einer lokalen Kopie des fd.
+    // `running` and `listenFD` are shared between the accept thread and the
+    // thread calling `stop`, so every access holds `stateLock`. The blocking
+    // `accept` runs outside the lock on a local copy of the fd.
     private func isRunning() -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }
         return running
@@ -251,16 +239,12 @@ public final class HTTPServer: @unchecked Sendable {
         return listenFD
     }
 
-    /// Hoert sofort auf, Verbindungen anzunehmen.
+    /// Stops accepting connections, then waits for in-flight requests.
     ///
-    /// - Parameter drainSeconds: So lange wird auf laufende Anfragen gewartet.
-    ///   `0` beendet ohne Warten (das alte Verhalten). Der Unterschied ist
-    ///   nicht kosmetisch: eine Anfrage, die beim Abschalten mitten im
-    ///   Upstream-Aufruf steht, hat das Modell bereits bezahlt — sie
-    ///   abzuschneiden kostet Geld und liefert dem Client nichts. Deshalb erst
-    ///   den Zulauf schliessen, dann austrinken lassen.
+    /// - Parameter drainSeconds: Maximum wait in seconds, `0` for none. Draining
+    ///   lets requests finish whose upstream call is already paid for.
     ///
-    /// - Returns: `true`, wenn beim Ende nichts mehr lief.
+    /// - Returns: `true` if nothing was still running at the end.
     @discardableResult
     public func stop(drainSeconds: TimeInterval = 0) -> Bool {
         stateLock.lock()
@@ -269,17 +253,14 @@ public final class HTTPServer: @unchecked Sendable {
         listenFD = -1
         stateLock.unlock()
         if fd >= 0 {
-            // Schliesst den Annahme-Socket: der blockierende `accept` im
-            // Accept-Thread kehrt dann mit Fehler zurueck und die Schleife
-            // endet, weil `isRunning()` jetzt false ist.
+            // Closing the listening socket makes the blocking `accept` fail,
+            // which ends the accept loop.
             shutdown(fd, Int32(SHUT_RDWR))
             close(fd)
         }
         guard drainSeconds > 0 else { return activeConnectionCount() == 0 }
 
-        // Gepollt statt per Bedingungsvariable: das hier ist der Abschaltpfad,
-        // er laeuft genau einmal, und eine Sperrdisziplin mit Signalen waere
-        // mehr Zustand fuer weniger Verlaesslichkeit.
+        // Polling is enough: the shutdown path runs once.
         let deadline = Date().addingTimeInterval(drainSeconds)
         while activeConnectionCount() > 0, Date() < deadline {
             Thread.sleep(forTimeInterval: 0.02)
@@ -309,9 +290,8 @@ public final class HTTPServer: @unchecked Sendable {
             stateLock.unlock()
 
             if overloaded {
-                // Abweisen kostet einen kurzen blockierenden Write im
-                // Accept-Thread — deutlich billiger als der Thread, den die
-                // Annahme kosten wuerde.
+                // One short blocking write on the accept thread is cheaper than
+                // a thread for the connection.
                 let rejected = HTTPConnection(fd: client)
                 rejected.respond(status: 503, json: ["error": "server overloaded"])
                 rejected.finish()
@@ -329,12 +309,9 @@ public final class HTTPServer: @unchecked Sendable {
     }
 
     private func serve(_ fd: Int32) {
-        // Zwei Timeouts, zwei verschiedene Gefahren:
-        // - SO_RCVTIMEO begrenzt EINEN blockierenden `read`. Ohne den haengt
-        //   ein Client, der nach dem Verbindungsaufbau schweigt.
-        // - SO_SNDTIMEO begrenzt EINEN blockierenden `write`/`send`. Ohne den
-        //   haengt ein Slow-Reader, der den Sendepuffer nicht leert (besonders
-        //   beim SSE-Streaming): `writeAll`/`writeChunk` gaeben sonst nie auf.
+        // SO_RCVTIMEO bounds a single blocking `read` (client that goes silent),
+        // SO_SNDTIMEO a single blocking `write`/`send` (slow reader that never
+        // drains the send buffer, mainly during SSE streaming).
         var timeout = timeval(tv_sec: time_t(readTimeoutSeconds), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                    socklen_t(MemoryLayout<timeval>.size))
@@ -344,27 +321,23 @@ public final class HTTPServer: @unchecked Sendable {
         let connection = HTTPConnection(fd: fd)
         defer { connection.finish() }
 
-        // Absoluter Deadline fuer das GESAMTE Lesen der Anfrage. Das
-        // Socket-Timeout begrenzt nur einen einzelnen `read`; ein Tropf von
-        // einem Byte knapp vor jedem Ablauf haelt seinen Thread sonst
-        // unbegrenzt (Slowloris). Die Deadline deckelt die Dauer ueber ALLE
-        // Lesevorgaenge dieser Verbindung.
+        // Absolute deadline for reading the whole request. The socket timeout
+        // bounds one `read` only, so a client trickling single bytes could
+        // otherwise hold its thread indefinitely (Slowloris).
         let deadline = Date().addingTimeInterval(TimeInterval(readTimeoutSeconds))
         guard let request = readRequest(fd, deadline: deadline) else {
             connection.respond(status: 400, json: ["error": "malformed request"])
             return
         }
-        // Gegen die ANGEKUENDIGTE Groesse pruefen, nicht nur gegen das bereits
-        // Gelesene: `readRequest` bricht bei zu grossem Content-Length frueh ab
-        // und liefert einen Teil-Rumpf — der laege unter der Grenze, und die
-        // Antwort waere faelschlich 400 (Parse-Fehler) statt 413.
+        // Check the declared size too: on an oversized Content-Length
+        // `readRequest` returns a partial body, which would yield 400, not 413.
         let declaredBytes = Int(request.header("content-length") ?? "0") ?? 0
         if request.body.count > maxBodyBytes || declaredBytes > maxBodyBytes {
             connection.respond(status: 413, json: ["error": "payload too large"])
             return
         }
 
-        // Bruecke vom blockierenden Verbindungs-Thread in die async-Welt.
+        // Bridge from the blocking connection thread into async code.
         let done = DispatchSemaphore(value: 0)
         let handler = self.handler
         Task {
@@ -374,25 +347,21 @@ public final class HTTPServer: @unchecked Sendable {
         done.wait()
     }
 
-    /// Liest Kopf und Rumpf. Nur `Content-Length`, kein chunked.
-    ///
-    /// `deadline` deckelt die Gesamtdauer ueber ALLE Lesevorgaenge: das
-    /// Socket-Timeout unterbricht nur einen einzelnen `read`, ein Tropf knapp
-    /// vor jedem Ablauf haelt die Verbindung sonst unbegrenzt.
+    /// Reads head and body (`Content-Length` only, no chunked encoding).
+    /// `deadline` caps the total duration across all reads.
     private func readRequest(_ fd: Int32, deadline: Date) -> HTTPRequest? {
         var buffer = Data()
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
         let separator = Data("\r\n\r\n".utf8)
 
-        // 1. Kopf lesen.
+        // 1. Read the head.
         var headerEnd: Range<Data.Index>?
         while headerEnd == nil {
             guard Date() < deadline else { return nil }
             let n = read(fd, &chunk, chunk.count)
             guard n > 0 else { return nil }
             buffer.append(contentsOf: chunk[0..<n])
-            // Obergrenze fuer den Kopf — sonst haelt eine Endlos-Headerflut die
-            // Verbindung offen (Slowloris-Variante).
+            // Cap the head size against an endless header flood.
             if buffer.count > 64 * 1024 { return nil }
             headerEnd = buffer.range(of: separator)
         }
@@ -425,16 +394,13 @@ public final class HTTPServer: @unchecked Sendable {
             headers[name] = value
         }
 
-        // Request-Smuggling-Schutz: dieser Server beherrscht KEIN chunked (nur
-        // Content-Length), also ist ein `Transfer-Encoding` gegen einen
-        // vorgelagerten Proxy ein CL/TE-Desync-Vektor — ablehnen statt still als
-        // Content-Length fehlzudeuten. Ebenso zwei widerspruechliche
-        // Content-Length-Header (last-wins waere genau die Desync-Luecke) und
-        // ein nicht-numerisches Content-Length.
+        // Request smuggling protection: without chunked support, a
+        // `Transfer-Encoding` header is a CL/TE desync vector behind a proxy.
+        // Reject it, along with conflicting or non-numeric Content-Length.
         if hasTransferEncoding || conflictingContentLength { return nil }
         if let raw = seenContentLength, Int(raw) == nil { return nil }
 
-        // 2. Rumpf lesen.
+        // 2. Read the body.
         var body = Data(buffer[headerRange.upperBound...])
         let expected = Int(headers["content-length"] ?? "0") ?? 0
         if expected > maxBodyBytes { return HTTPRequest(method: method, path: path,
