@@ -1,5 +1,5 @@
-# Formatgrundlagen fuer Beitraege; die inhaltlichen Konventionen
-# (Kommentarsprache, Header) stehen in CONTRIBUTING.md.
+# Formatting basics. Conventions for comments and file headers are in
+# CONTRIBUTING.md.
 root = true
 
 [*]
@@ -17,5 +17,5 @@ indent_style = space
 indent_size = 2
 
 [*.md]
-# Zwei Leerzeichen am Zeilenende sind in Markdown ein harter Umbruch.
+# Two trailing spaces are a hard line break in Markdown.
 trim_trailing_whitespace = false
