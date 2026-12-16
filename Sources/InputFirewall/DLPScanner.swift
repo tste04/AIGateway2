@@ -6,47 +6,35 @@ import GatewayCore
 
 // MARK: - DLP (Data Loss Prevention)
 //
-// Was diese Stufe von einer weiteren Injection-Regelliste unterscheidet, ist
-// nicht das Regelwerk, sondern die HANDLUNG: block / redact / allow.
+// Each rule carries an action: allow, redact, or block. `redact` removes the
+// match and forwards the rest, so a rule can protect without rejecting the
+// whole request. Unlike PII masking, redaction is one-way: DLP covers content
+// that must not leave the organization, so nothing is restored on the response
+// path.
 //
-// **`redact` ist der eigentliche Punkt.** Ein DLP-Treffer muss nicht die
-// Anfrage kippen — er muss die Stelle entfernen. Wer nur blocken kann, zwingt
-// jede Organisation zu „ganz oder gar nicht" und bekommt deshalb Regeln, die
-// niemand scharf schaltet.
-//
-// UNTERSCHIED ZUR PII-MASKIERUNG, der leicht uebersehen wird: Maskierung ist
-// eine KLAMMER — hin ersetzt, zurueck eingesetzt. Redaktion ist EINWEG. Was
-// hier entfernt wird, kommt auf dem Rueckweg nicht wieder, und das ist Absicht:
-// bei PII geht es um Datensparsamkeit gegenueber dem Provider, bei DLP um
-// Inhalte, die das Haus gar nicht verlassen duerfen. Ein Rueckweg waere hier
-// ein Leck mit Extraschritt.
-//
-// Provenienz gewichtet NICHT (Multiplikator 1.0) — dieselbe Begruendung wie
-// bei PII: ein Geschaeftsgeheimnis ist in einer Systemnachricht so
-// schutzbeduerftig wie in einer Tool-Ausgabe. Anders als bei Injection, wo die
-// Herkunft die Gefaehrlichkeit bestimmt.
+// Provenance does not weight the score (multiplier 1.0): a trade secret needs
+// the same protection in a system message as in tool output.
 
-/// Was bei einem Treffer geschieht.
+/// What happens on a match.
 public enum DLPAction: String, Sendable, Codable, CaseIterable {
-    /// Nur protokollieren. Der Befund steht im Audit, aendert aber nichts —
-    /// der Weg, eine Regel scharf zu beobachten, bevor man sie scharf stellt.
+    /// Records a finding in the audit and changes nothing. Use it to observe
+    /// a rule before enforcing it.
     case allow
-    /// Die Fundstelle entfernen und weiterreichen. **Unumkehrbar.**
+    /// Removes the match and forwards the request. Irreversible.
     case redact
-    /// Die Anfrage abweisen.
+    /// Rejects the request.
     case block
 }
 
-/// Eine DLP-Regel: Muster plus Handlung.
+/// A DLP rule: a pattern plus an action.
 ///
-/// `@unchecked Sendable` aus demselben Grund wie bei `InjectionRule`:
-/// `NSRegularExpression` ist immutable und laut Dokumentation threadsicher.
+/// `@unchecked Sendable`: `NSRegularExpression` is immutable and thread-safe.
 public struct DLPRule: @unchecked Sendable {
     public let id: RuleID
     public let action: DLPAction
     public let severity: Severity
     public let message: String
-    /// Was bei `redact` an die Fundstelle tritt.
+    /// Replacement text for a `redact` match.
     public let replacement: String
 
     private let regex: NSRegularExpression
@@ -75,8 +63,8 @@ public struct DLPRule: @unchecked Sendable {
         regex.numberOfMatches(in: text, range: NSRange(text.startIndex..., in: text))
     }
 
-    /// Ersetzt alle Fundstellen. `escapedTemplate`, damit ein `$` im Ersatz
-    /// nicht als Gruppenverweis gelesen wird.
+    /// Replaces all matches. `escapedTemplate` keeps a `$` in the replacement
+    /// from being read as a group reference.
     func redacting(_ text: String) -> String {
         regex.stringByReplacingMatches(
             in: text, range: NSRange(text.startIndex..., in: text),
@@ -90,10 +78,8 @@ public struct DLPScanner: ContentScanner {
 
     private let rules: [DLPRule]
 
-    /// - Parameter rules: Default ist der mitgelieferte Katalog. Er ist
-    ///   bewusst klein: echte DLP-Regeln sind organisationsspezifisch
-    ///   (Projektnamen, Vertragsnummern, Kundenkennungen) und gehoeren in die
-    ///   Konfiguration, nicht in die Bibliothek.
+    /// - Parameter rules: Defaults to the built-in catalog, which is small on
+    ///   purpose: real DLP rules are organization-specific configuration.
     public init(rules: [DLPRule] = DLPScanner.defaultRules) {
         self.rules = rules
     }
@@ -115,8 +101,8 @@ public struct DLPScanner: ContentScanner {
                 text = rule.redacting(text)
                 redacted = true
             case .block:
-                // Gewicht 1.0: eine DLP-Blockregel ist kein Risikobeitrag, den
-                // man gegen andere aufrechnet — sie ist eine Betreiber-Ansage.
+                // Weight 1.0: a block rule is an operator decision, not a risk
+                // contribution weighed against other findings.
                 raw += 1.0
             }
 
@@ -124,8 +110,8 @@ public struct DLPScanner: ContentScanner {
                 ruleID: rule.id,
                 category: .dlp,
                 severity: rule.severity,
-                // `allow` und `redact` tragen NICHT zum Risiko bei: der eine
-                // beobachtet nur, der andere hat das Problem bereits behoben.
+                // `allow` only observes and `redact` has already removed the
+                // match, so neither adds to the risk score.
                 weight: rule.action == .block ? 1.0 : 0,
                 message: "dlp \(rule.action.rawValue): \(rule.message)",
                 occurrences: hits))
@@ -135,32 +121,22 @@ public struct DLPScanner: ContentScanner {
             findings: findings,
             content: text,
             rawScore: raw,
-            // Siehe Kopfkommentar: Herkunft aendert die Schutzbeduerftigkeit
-            // eines Geschaeftsgeheimnisses nicht.
+            // Neutral: provenance does not weight DLP (see file header).
             trustMultiplier: 1.0,
             wasModified: redacted)
     }
 
-    // MARK: - Katalog
+    // MARK: - Catalog
 
-    /// Der mitgelieferte Katalog. Zwei Regelklassen, und sie haben aus gutem
-    /// Grund UNTERSCHIEDLICHE Default-Handlungen.
+    /// The built-in catalog.
     ///
-    /// **Klassifizierungs-Vermerke (DLP-001/002) beobachten nur.** Der Vermerk
-    /// ist nicht das Geheimnis — das Dokument ist es. Ihn wegzuredigieren
-    /// entfernt genau das Wort, das den Betreiber gewarnt haette, und laesst
-    /// den Inhalt unveraendert ziehen; das waere Redaktionstheater. Ihn zu
-    /// blocken waere umgekehrt eine Zumutung, weil „vertraulich" auch in
-    /// harmlosen Saetzen steht. Also `allow`: der Befund steht im Audit, und
-    /// wer sieht, dass in seiner Organisation markierte Dokumente ans Modell
-    /// gehen, stellt die Regel selbst auf `block`.
+    /// Classification markers (DLP-001/002) default to `allow`: the marker is
+    /// not the secret, the document is. Redacting it would remove the one word
+    /// that flags the document and still forward the content; blocking would
+    /// reject harmless sentences that contain `vertraulich` or "confidential".
     ///
-    /// **Interne Adressen (DLP-003) werden redigiert**, denn dort IST die
-    /// Fundstelle der Verlust: ein Hostname verraet interne Topologie, und
-    /// entfernt man ihn, ist der Schaden tatsaechlich behoben.
-    ///
-    /// Der Katalog ist bewusst klein: echte DLP-Regeln sind
-    /// organisationsspezifisch und gehoeren in die Konfiguration.
+    /// Internal addresses (DLP-003) are redacted because the match itself is the
+    /// leak: a hostname reveals internal topology.
     public static let defaultRules: [DLPRule] = [
         DLPRule(id: "DLP-001", action: .allow, severity: .high,
                 message: "classification marker (de)",
@@ -175,9 +151,8 @@ public struct DLPScanner: ContentScanner {
                 pattern: #"\bhttps?://[A-Za-z0-9.-]*\.(intern|internal|local|lan|corp)\b[^\s]*"#,
                 replacement: "[INTERNAL-URL]"),
     ].compactMap { $0 } + defaultSecretDLPRules
-    // Secret-Formate (DLP-01x) werden redigiert, nicht nur gemeldet: die
-    // Injection-Stufe erkennt sie (SEC-00x, Gewicht), aber ein einzelnes Secret
-    // scort unter der Blockschwelle. DLP laeuft nach der Maskierung und VOR dem
-    // Cache-Schluessel, entfernt das Secret also, bevor es den Provider oder den
-    // Cache-Index erreicht. Einweg: kein Rueckweg fuer Zugangsdaten.
+    // Secret formats (DLP-010 and up) are redacted, not only reported: a single
+    // secret scores below the block threshold in the injection stage (SEC-0xx).
+    // DLP runs after masking and before the cache key is computed, so the secret
+    // reaches neither the provider nor the cache index.
 }

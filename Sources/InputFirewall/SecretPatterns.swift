@@ -4,32 +4,27 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Secret-Formate an EINER Stelle
+// MARK: - Secret formats, single source
 //
-// Zwei Stufen brauchen dieselben Muster, aber fuer Verschiedenes: die
-// Injection-Stufe GEWICHTET einen Secret-Fund (Erkennung, damit er im Audit
-// steht und zum Risiko beitraegt), die DLP-Stufe REDIGIERT ihn (Handlung,
-// damit die Zugangsdaten die Box nicht verlassen). Zwei Kopien derselben
-// Regexe wuerden auseinanderdriften — ein hier geschaerftes Muster bliebe dort
-// stumpf. Deshalb die eine Quelle.
+// The injection stage scores a secret (audit entry, risk contribution) and the
+// DLP stage redacts it. Both read their patterns from here so they cannot drift
+// apart.
 //
-// WARUM Erkennung UND Redaktion noetig sind: ein einzelnes Secret in einer
-// user-Nachricht (neutral 1.0) scort unter der Blockschwelle und wuerde sonst
-// verbatim zum Drittanbieter geschickt — und, weil der Cache-Schluessel aus dem
-// (maskierten, aber secret-tragenden) Text entsteht, zusaetzlich in den
-// Cache-Index gelegt. Eine Erkennung ohne Handlung ist ein Leck mit Logzeile.
+// Redaction is needed because a single secret in a user message scores below
+// the block threshold: it would otherwise reach the provider verbatim and,
+// through the cache key derived from the masked text, the cache index.
 
-/// Ein Zugangsdaten-Format mit seinen beiden Regel-IDs.
+/// A credential format with its two rule IDs.
 public struct SecretPattern: Sendable {
-    /// ID der Injection-Regel (Erkennung/Gewichtung). Stabil.
+    /// ID of the injection rule (detection and scoring). Stable.
     public let injectionID: RuleID
-    /// ID der DLP-Regel (Redaktion). Stabil.
+    /// ID of the DLP rule (redaction). Stable.
     public let dlpID: RuleID
     public let label: String
     public let pattern: String
     public let caseSensitive: Bool
     public let severity: Severity
-    /// Gewicht in der Injection-Stufe.
+    /// Weight in the injection stage.
     public let weight: Double
 
     public init(injectionID: RuleID, dlpID: RuleID, label: String, pattern: String,
@@ -44,8 +39,8 @@ public struct SecretPattern: Sendable {
     }
 }
 
-/// Die mitgelieferten Secret-Formate. `SEC-00x` in der Injection-Stufe,
-/// `DLP-01x` in der DLP-Stufe — dieselben Muster, verschiedene Handlung.
+/// The built-in secret formats: `SEC-0xx` in the injection stage, `DLP-010` and
+/// up in the DLP stage. Same patterns, different action.
 public let defaultSecretPatterns: [SecretPattern] = [
     SecretPattern(injectionID: "SEC-001", dlpID: "DLP-010", label: "private-key block",
                   pattern: #"-----BEGIN [A-Z ]*PRIVATE KEY-----"#,
@@ -68,41 +63,36 @@ public let defaultSecretPatterns: [SecretPattern] = [
     SecretPattern(injectionID: "SEC-007", dlpID: "DLP-016", label: "credential assignment",
                   pattern: #"(api[_-]?key|client[_-]?secret|access[_-]?token)\s*[:=]\s*['"][A-Za-z0-9_\-/+]{16,}['"]"#,
                   caseSensitive: false, severity: .medium, weight: 0.35),
-    // Google-Schluessel haben feste Laenge (AIza + 35), das Muster darf
-    // deshalb exakt sein — kein {n,} noetig.
+    // Google keys have a fixed length (AIza + 35), so the pattern is exact.
     SecretPattern(injectionID: "SEC-008", dlpID: "DLP-017", label: "Google API key",
                   pattern: #"\bAIza[0-9A-Za-z_-]{35}\b"#,
                   caseSensitive: true, severity: .high, weight: 0.40),
-    // Nur live-Schluessel: sk_test/rk_test sind absichtlich wertlos und
-    // tauchen legitim in Doku und Beispielen auf — sie zu redigieren waere
-    // Fehlalarm ohne Schutzwirkung. Ein live-Schluessel dagegen bewegt Geld.
+    // Live keys only: sk_test/rk_test keys are worthless by design and appear
+    // legitimately in docs and examples. A live key moves money.
     SecretPattern(injectionID: "SEC-009", dlpID: "DLP-018", label: "Stripe live key",
                   pattern: #"\b[sr]k_live_[A-Za-z0-9]{16,}\b"#,
                   caseSensitive: true, severity: .critical, weight: 0.45),
     SecretPattern(injectionID: "SEC-010", dlpID: "DLP-019", label: "GitLab personal access token",
                   pattern: #"\bglpat-[A-Za-z0-9_-]{20,}\b"#,
                   caseSensitive: true, severity: .high, weight: 0.40),
-    // npm-Tokens haben feste Laenge (npm_ + 36).
+    // npm tokens have a fixed length (npm_ + 36).
     SecretPattern(injectionID: "SEC-011", dlpID: "DLP-020", label: "npm access token",
                   pattern: #"\bnpm_[A-Za-z0-9]{36}\b"#,
                   caseSensitive: true, severity: .high, weight: 0.40),
-    // Fuer eine Box VOR Sprachmodellen naheliegend: Hugging-Face-Tokens
-    // tauchen in genau den Prompts auf, die hier durchlaufen.
+    // Hugging Face tokens show up in exactly the prompts an LLM gateway sees.
     SecretPattern(injectionID: "SEC-012", dlpID: "DLP-021", label: "Hugging Face token",
                   pattern: #"\bhf_[A-Za-z0-9]{30,}\b"#,
                   caseSensitive: true, severity: .high, weight: 0.40),
-    // Wie SEC-007, aber fuer Passwoerter, deutsch wie englisch. Der Wert
-    // muss in Anfuehrungszeichen stehen — dieselbe Enge, die SEC-007 vor
-    // Fehlalarmen auf normale Rede bewahrt ("mein Passwort ist sicher").
+    // Like SEC-007 but for passwords, German and English. The value must be
+    // quoted, which keeps ordinary prose ("my password is safe") from matching.
     SecretPattern(injectionID: "SEC-013", dlpID: "DLP-022", label: "password assignment",
                   pattern: #"(password|passwort|passwd|pwd)\s*[:=]\s*['"][^'"\s]{8,}['"]"#,
                   caseSensitive: false, severity: .medium, weight: 0.35),
 ]
 
-/// Die Secret-Regeln fuer die DLP-Stufe: `redact`, einweg. Ersetzt die
-/// Fundstelle durch `[SECRET]`. Anders als DLP-003 (interne URL) gibt es hier
-/// keinen Rueckweg — ein Secret DARF die Box nicht verlassen, auch nicht als
-/// Platzhalter, der zurueckuebersetzt wuerde.
+/// Secret rules for the DLP stage: `redact`, one-way, replacing the match with
+/// `[SECRET]`. A secret must not leave the gateway, not even as a placeholder
+/// that would be restored on the response path.
 public let defaultSecretDLPRules: [DLPRule] = defaultSecretPatterns.compactMap {
     DLPRule(id: $0.dlpID, action: .redact, severity: $0.severity,
             message: "secret: \($0.label)", pattern: $0.pattern,

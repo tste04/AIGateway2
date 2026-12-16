@@ -8,23 +8,23 @@ import Darwin
 import Glibc
 #endif
 
-// MARK: - Tresor
+// MARK: - Vault
 //
-// Klarwert <-> Token, als 0600-JSON-Datei. Tokens sind stabil ueber Neustarts:
-// dieselbe Person bekommt immer dasselbe Token. Das haelt Antworten kohaerent
-// und erhoeht die Cache-Trefferquote.
+// Maps original values to tokens and back, stored as a 0600 JSON file. Tokens
+// are stable across restarts: the same person always gets the same token, which
+// keeps answers coherent and raises the cache hit rate.
 //
-// MEHRMANDANTEN-REGEL (wichtig): Ein Vault gehoert GENAU EINER Partition.
-// Zwei Mandanten duerfen sich keinen Vault teilen — sonst laufen ihre
-// Token-Raeume ineinander. Pfad ueber `PseudonymVault.url(baseDirectory:partition:)`
-// bilden, Partition aus `Principal.cachePartition` bzw. dem Mandanten.
+// A vault belongs to exactly one partition. Two tenants must not share a vault,
+// or their token spaces would mix. Build the path with
+// `PseudonymVault.url(baseDirectory:partition:)` and derive the partition from
+// `Principal.cachePartition` or the tenant.
 
 public actor PseudonymVault {
 
     struct Entry: Codable {
         let token: String
-        let value: String      // Anzeige-/Erstwert
-        let canonical: String  // normalisierter Schluessel ("person|anna schmidt")
+        let value: String      // display value (first one seen)
+        let canonical: String  // normalized key ("person|anna schmidt")
         let category: String
     }
 
@@ -36,17 +36,17 @@ public actor PseudonymVault {
     private let onWarning: (@Sendable (String) -> Void)?
 
     /// - Parameters:
-    ///   - fileURL: Ablage (0600). `nil` = nur In-Memory (Tests, zustandslose Knoten).
-    ///   - onWarning: Diagnose-Senke. Bewusst injiziert statt fest verdrahtet —
-    ///     der Kern soll kein Logging-Framework kennen.
+    ///   - fileURL: Storage file (0600). `nil` means in-memory only.
+    ///   - onWarning: Diagnostics sink, injected so the core does not depend on
+    ///     a logging framework.
     public init(fileURL: URL?, onWarning: (@Sendable (String) -> Void)? = nil) {
         self.fileURL = fileURL
         self.onWarning = onWarning
         reloadAndMerge()
     }
 
-    /// Pfad eines partitionsgebundenen Vaults. Die Partition wird dateisystem-sicher
-    /// kodiert, damit Mandanten-/Scope-Strings keine Pfad-Tricks erlauben.
+    /// Path of a partition-bound vault. The partition is escaped so that tenant
+    /// or scope strings cannot be used for path tricks.
     public static func url(baseDirectory: URL, partition: String) -> URL {
         let safe = partition.unicodeScalars.map { s -> String in
             let ok = CharacterSet.alphanumerics.contains(s) || s == "-" || s == "_"
@@ -55,12 +55,13 @@ public actor PseudonymVault {
         return baseDirectory.appendingPathComponent("pseudonyms-\(safe.isEmpty ? "default" : safe).json")
     }
 
-    /// Liest die Datei (neu) ein und vereinigt sie mit dem In-Memory-Zustand.
-    /// Mehrere Prozesse koennen auf derselben Datei arbeiten — vor jedem Praegen
-    /// wird unter File-Lock neu geladen, damit Zaehler und Zuordnungen stimmen.
-    /// Eine NICHT dekodierbare Datei wird beiseitegelegt statt still als leer
-    /// behandelt — sonst spraengen Zaehler zurueck und Tokens wuerden fuer FREMDE
-    /// Personen wiederverwendet.
+    /// Reads the file and merges it into the in-memory state. Several processes
+    /// can share one file, so it is reloaded under the file lock before every
+    /// mint to keep counters and mappings consistent.
+    ///
+    /// An undecodable file is moved aside (`.corrupt`) and reported through
+    /// `onWarning` rather than silently treated as empty: the counters restart,
+    /// so new tokens can repeat ones already handed out for other people.
     private func reloadAndMerge() {
         guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
         guard let stored = try? JSONDecoder().decode([Entry].self, from: data) else {
@@ -75,7 +76,7 @@ public actor PseudonymVault {
             canonicalToToken[e.canonical] = e.token
             if tokenToValue[e.token] == nil, !e.value.isEmpty { tokenToValue[e.token] = e.value }
         }
-        // Zaehler aus dem hoechsten vergebenen Suffix rekonstruieren ("[Person-12]").
+        // Rebuild the counters from the highest assigned suffix ("[Person-12]").
         for e in entries {
             let body = e.token.dropFirst().dropLast()
             let parts = body.split(separator: "-", maxSplits: 1)
@@ -86,11 +87,12 @@ public actor PseudonymVault {
         }
     }
 
-    /// Exklusiver Datei-Lock um Reload+Mint+Save — verhindert Last-Writer-Wins und
-    /// doppelt vergebene Token-Nummern zwischen parallelen Prozessen.
+    /// Exclusive file lock around reload, mint, and save. Prevents lost updates
+    /// and duplicate token numbers between concurrent processes.
     private func withFileLock<T>(_ body: () -> T) -> T {
         guard let fileURL else { return body() }
-        // Verzeichnis VOR dem Lock anlegen — sonst liefe der allererste Mint ungelockt.
+        // Create the directory before taking the lock, otherwise the very first
+        // mint would run unlocked.
         try? FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -103,7 +105,7 @@ public actor PseudonymVault {
         return body()
     }
 
-    /// Liefert das stabile Token fuer einen Klarwert — legt bei Bedarf ein neues an.
+    /// Returns the stable token for an original value, minting one if needed.
     func token(for value: String, canonical: String, category: PseudonymCategory,
                aliasCanonicals: [String] = []) -> String {
         if let existing = canonicalToToken[canonical] {
@@ -126,10 +128,9 @@ public actor PseudonymVault {
         }
     }
 
-    /// Bestehende Personen-Zuordnung fuer einen Nachnamen — mit dem Wissen, ob sie
-    /// von einer BLOSSEN Nachnamens-Nennung stammt oder von einem vollen Namen.
-    /// Namensvettern-Schutz: "Bernd Schmidt" darf NICHT auf das Token von
-    /// "Anna Schmidt" verschmolzen werden.
+    /// Existing person mapping for a surname, with whether it comes from a bare
+    /// surname mention or from a full name. Guards against namesakes:
+    /// "Bernd Schmidt" must not be merged into the token of "Anna Schmidt".
     func personLink(forSurname surname: String) -> (token: String, isBareSurname: Bool)? {
         let s = surname.lowercased()
         let prefix = PseudonymCategory.person.rawValue + "|"
@@ -137,10 +138,9 @@ public actor PseudonymVault {
         for e in entries where e.category == PseudonymCategory.person.rawValue {
             let name = e.canonical.hasPrefix(prefix) ? String(e.canonical.dropFirst(prefix.count)) : e.canonical
             if name == s {
-                // Echte Bloss-Nennung ('Frau Schmidt' zuerst gesehen) traegt einen Wert;
-                // ein von 'Anna Schmidt' ABGELEITETER Nachnamen-Alias ist wertlos
-                // (value "") und zaehlt wie der volle Name — sonst verschmilzt
-                // 'Bernd Schmidt' doch.
+                // A real bare mention (`Frau Schmidt` seen first) carries a value.
+                // A surname alias derived from `Anna Schmidt` has an empty value
+                // and counts as the full name, so `Bernd Schmidt` is not merged.
                 if e.value.isEmpty { fullMatch = fullMatch ?? e.token; continue }
                 return (e.token, true)
             }
@@ -150,8 +150,8 @@ public actor PseudonymVault {
         return nil
     }
 
-    /// Sucht ein bestehendes Personen-Token, dessen kanonischer Name auf diesen
-    /// Nachnamen endet (Verkettung 'Frau Schmidt' <-> 'Anna Schmidt').
+    /// Finds an existing person token whose canonical name equals or ends with
+    /// this surname (links `Frau Schmidt` to `Anna Schmidt`).
     func personToken(forSurname surname: String) -> String? {
         let s = surname.lowercased()
         let prefix = PseudonymCategory.person.rawValue + "|"
@@ -162,8 +162,8 @@ public actor PseudonymVault {
         return nil
     }
 
-    /// Registriert einen weiteren Schluessel fuer ein BESTEHENDES Token —
-    /// Nachnamen-Verkettung, ohne ein neues Token zu praegen.
+    /// Registers an additional key for an existing token (surname linking)
+    /// without minting a new one.
     func registerAlias(canonical: String, value: String, token: String, category: PseudonymCategory) {
         guard canonicalToToken[canonical] == nil else { return }
         withFileLock {
@@ -176,18 +176,14 @@ public actor PseudonymVault {
         }
     }
 
-    /// Rueckuebersetzung aus dem Vault-Wissen (Tokens UND Alias-Formen).
-    /// Fuer den Antwortpfad ist `MaskingSession.unmask` vorzuziehen — die traegt
-    /// exakt die Zuordnung DIESER Anfrage.
+    /// Restores from the vault's mappings (tokens and alias forms). On the
+    /// response path prefer `MaskingSession.unmask`.
     func restore(_ text: String) -> String {
         guard !text.isEmpty, !tokenToValue.isEmpty else { return text }
-        // Alle Suchformen (Token UND Alias-Name) einsammeln und LAENGSTE zuerst
-        // ersetzen — genau wie `MaskingSession.unmask`. Sonst zerlegt eine
-        // kuerzere Form eine laengere: `[Person-1]` ist ein Praefix von
-        // `[Person-10]`, und der Alias `Alex A.` ist einer von `Alex A.1`. Die
-        // Reihenfolge darf NICHT von der Dictionary-Iteration abhaengen — Swift
-        // wuerfelt den Hash-Seed je Prozess, sonst waere die Ersetzung ein
-        // Muenzwurf (genau die Fehlerklasse, vor der CONTRIBUTING.md warnt).
+        // Replace the longest search form (token or alias name) first, as
+        // `MaskingSession.unmask` does: the alias `Alex A.` is a prefix of
+        // `Alex A.1`. Sorting also keeps the result independent of dictionary
+        // iteration order, which Swift randomizes per process.
         var forms: [(search: String, value: String)] = []
         for (token, value) in tokenToValue {
             forms.append((token, value))
@@ -202,11 +198,10 @@ public actor PseudonymVault {
         return out
     }
 
-    /// Anzeige-Klarwert eines Tokens. Basis fuer die Rueckuebersetzung.
     func value(forToken token: String) -> String? { tokenToValue[token] }
 
-    /// Alle bekannten Personen-Klarnamen mit ihrem Token — fuer den
-    /// Nachschlag-Durchgang: einmal gelernte Namen werden ueberall ersetzt.
+    /// All known person names (canonical form) with their tokens, for the lookup
+    /// pass that replaces a learned name everywhere.
     func personNames() -> [(name: String, token: String)] {
         let prefix = PseudonymCategory.person.rawValue + "|"
         return entries.compactMap { e in
@@ -217,7 +212,7 @@ public actor PseudonymVault {
         }
     }
 
-    /// Alle Zuordnungen — lokal, Klartext, gewollt (Betreiber-Einsicht).
+    /// All mappings in cleartext, for local inspection by the operator.
     public func allEntries() -> [(token: String, value: String, category: String)] {
         var seen = Set<String>()
         var out: [(token: String, value: String, category: String)] = []
@@ -255,10 +250,9 @@ public actor PseudonymVault {
             onWarning?("vault mapping not encodable — mapping is NOT persisted")
             return
         }
-        // Crash-sicher: erst 0600-Tempdatei, dann POSIX-rename(2) — atomar, ersetzt
-        // bestehende Ziele und verhaelt sich auf macOS UND Linux gleich.
-        // (FileManager.replaceItemAt ist auf corelibs-foundation unzuverlaessig und
-        // kann im Fehlerfall sogar die ZIELDATEI entfernen.)
+        // Crash-safe: write a 0600 temp file, then rename(2), which is atomic and
+        // behaves the same on macOS and Linux. `FileManager.replaceItemAt` is
+        // unreliable in corelibs-foundation and can remove the target on failure.
         let tmp = fileURL.deletingLastPathComponent()
             .appendingPathComponent(fileURL.lastPathComponent + ".tmp")
         try? FileManager.default.removeItem(at: tmp)

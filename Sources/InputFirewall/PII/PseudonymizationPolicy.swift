@@ -4,15 +4,15 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Regeln der Pseudonymisierung
+// MARK: - Pseudonymization rules
 //
-// Schutz und Antwortqualitaet sind ein Zielkonflikt. Deshalb ist das Gate
-// stufenlos einstellbar und die Qualitaet wird MITGEMESSEN (Dichte-Waechter).
+// Protection and answer quality trade off against each other, so the gate is
+// configurable per category and measures quality through the density guard.
 
-/// Erkennungs-Kategorien mit ihren Token-Praefixen.
+/// Detection categories with their token prefixes.
 public enum PseudonymCategory: String, CaseIterable, Sendable, Codable {
     case person, mail, tel, iban, adresse, ort
-    /// Nutzer-kuratierte Denylist-Begriffe (Codenamen, Mandate) — immer ersetzen.
+    /// User-curated denylist terms (code names, client matters). Always replaced.
     case custom = "begriff"
 
     var tokenPrefix: String {
@@ -27,7 +27,7 @@ public enum PseudonymCategory: String, CaseIterable, Sendable, Codable {
         }
     }
 
-    /// Stabile Regel-ID fuer Audit und Suppression.
+    /// Stable rule ID for audit and suppression.
     public var ruleID: RuleID {
         switch self {
         case .person: return "PII-001"
@@ -49,30 +49,30 @@ public enum PseudonymCategory: String, CaseIterable, Sendable, Codable {
     }
 }
 
-/// Konfigurierbare Pseudonymisierungs-Regeln.
+/// Configurable pseudonymization rules.
 public struct PseudonymizationPolicy: Codable, Sendable, Equatable {
-    /// Standard AUS (Opt-in wie jede Expositions-Entscheidung).
+    /// Off by default (opt-in, like every exposure decision).
     public var enabled: Bool
-    /// Kategorien, die nicht ersetzt werden (== Modus off).
+    /// Categories that are not replaced (same as mode "off").
     public var disabledCategories: [String]?
-    /// Preset: "minimal" (nur mail/tel/iban) · "standard" (alles, Default) ·
-    /// "streng" (zusaetzlich ALLE grossgeschriebenen Namens-Ketten — Privatsphaere
-    /// vor Praezision; der Dichte-Waechter meldet die Kosten).
+    /// Preset: "minimal" (mail, tel, iban only), "standard" (everything, the
+    /// default), or "streng" (strict: also all capitalized name chains, privacy
+    /// over precision; the density guard reports the cost).
     public var profile: String?
-    /// Feinsteuerung pro Kategorie: "off" | "token" | "alias" (alias nur fuer person;
-    /// andere Kategorien behandeln alias wie token). Ueberschreibt das Profil.
+    /// Per-category mode: "off", "token", or "alias". Only `person` supports
+    /// alias; other categories treat it as token. Overrides the profile.
     public var categoryModes: [String: String]?
-    /// Nie ersetzen (exakter Wert, case-insensitiv) — z. B. "Amtsgericht Koeln".
+    /// Never replaced (exact value, case-insensitive), e.g. "Amtsgericht Koeln".
     public var allowlist: [String]?
-    /// Immer ersetzen, auch ohne Heuristik-Treffer — Codenamen, Mandate.
+    /// Always replaced, even without a heuristic match (code names, client matters).
     public var denylist: [String]?
-    /// Die in der Anfrage selbst genannte Person bleibt Klartext (Default an).
+    /// People named in the request itself stay in cleartext (default on).
     public var keepQueriedEntity: Bool?
-    /// Dichte-Schwelle: Anteil Token pro Inhaltswort, ab dem ein Treffer als
-    /// semantisch entkernt gilt (Default 0.35).
+    /// Density threshold: tokens per word above which a text counts as
+    /// semantically hollowed out (default 0.35).
     public var maxTokenDensity: Double?
-    /// Reaktion auf zu dichte Treffer:
-    /// "warn" (nur Befund, Default) · "abstain" (blockt).
+    /// Reaction when the density threshold is exceeded: "warn" (finding only,
+    /// default) or "abstain" (blocks).
     public var onDensityExceeded: String?
 
     public init(enabled: Bool = false, disabledCategories: [String]? = nil,
@@ -92,34 +92,32 @@ public struct PseudonymizationPolicy: Codable, Sendable, Equatable {
     }
 
     public static let standard = PseudonymizationPolicy()
-    /// Im Gateway sinnvolle Voreinstellung: an, Standardprofil.
+    /// Sensible default for the gateway: enabled, standard profile.
     public static let gatewayDefault = PseudonymizationPolicy(enabled: true, profile: "standard")
 
-    // MARK: Aufloesung
+    // MARK: Resolution
 
     public enum Mode: String, Sendable { case off, token, alias }
-    /// `warn` protokolliert nur, `abstain` blockt. Ein frueher angebotenes
-    /// `trim` war nie umgesetzt und fiel still in `warn` — als scheinbare
-    /// Option schlimmer als keine, deshalb entfernt.
+    /// `warn` only records a finding, `abstain` blocks the request.
     public enum DensityAction: String, Sendable { case warn, abstain }
 
-    /// Wirksamer Modus einer Kategorie: explizite Feinsteuerung > disabled >
-    /// Denylist-Sonderfall > Profil.
+    /// Effective mode of a category. Precedence: explicit per-category mode,
+    /// disabled categories, denylist special case, profile.
     public func mode(for category: PseudonymCategory) -> Mode {
         if let raw = categoryModes?[category.rawValue], let m = Mode(rawValue: raw) { return m }
         if let disabled = disabledCategories,
            disabled.contains(where: { $0.lowercased() == category.rawValue }) { return .off }
-        // Denylist-Begriffe sind EXPLIZITER Nutzerwille — sie greifen in jedem Profil.
+        // Denylist terms are explicit user intent and apply in every profile.
         if category == .custom { return .token }
         switch profile?.lowercased() {
         case "minimal":
             return [.mail, .tel, .iban].contains(category) ? .token : .off
         default:
-            return .token   // "standard", "streng", nil — alles ersetzen
+            return .token   // "standard", "streng", nil: replace everything
         }
     }
 
-    /// "streng": zusaetzlich generische Namens-Ketten ohne Lexikon/Anrede erkennen.
+    /// "streng": also detect generic name chains without lexicon or honorific.
     public var strictNameChains: Bool { profile?.lowercased() == "streng" }
 
     public var effectiveKeepQueriedEntity: Bool { keepQueriedEntity ?? true }

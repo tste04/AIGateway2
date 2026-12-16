@@ -3,33 +3,31 @@
 
 import Foundation
 
-// MARK: - Das Gate
+// MARK: - Pseudonymizer
 //
-// Erkennt personenbezogene Klardaten deterministisch (kein LLM, kein Netz) und
-// ersetzt sie durch stabile Tokens (oder generische Aliasse). Die Zuordnung
-// bleibt ausschliesslich lokal — der Provider sieht Struktur, nie Klarnamen.
+// Detects personal data deterministically (no LLM, no network) and replaces it
+// with stable tokens or generic aliases. The mapping stays local: the provider
+// sees structure, never real names.
 //
-// BEWUSSTE GRENZEN (ehrlich, gehoeren in jede Betriebsdoku):
-// - Deterministische Heuristiken. KEINE Vollstaendigkeitsgarantie — Freitext
-//   kann Personenbezug tragen, den keine Heuristik sieht. Pseudonymisierung
-//   ergaenzt Datenminimierung, sie ersetzt sie nicht.
-// - Erkennung ist auf deutschsprachige Muster optimiert (Anreden, Strassen,
-//   PLZ). Andere Sprachraeume brauchen eigene Muster.
-// - Tokens sind absichtlich lesbar ([Person-1]); der Alias-Modus ersetzt
-//   Personen stattdessen durch klar generische Namen ('Alex M.'), weil Modelle
-//   ueber natuerliche Namen besser schliessen. Kollisionsrisiko mit echten
-//   Namen ist dokumentiert.
+// Limits:
+// - Heuristics give no completeness guarantee: free text can identify a person
+//   in ways no pattern catches. Pseudonymization complements data minimization,
+//   it does not replace it.
+// - Detection is tuned for German (honorifics, street names, postal codes).
+// - Tokens are readable on purpose (`[Person-1]`). Alias mode uses generic names
+//   (`Alex A.`) because models reason better over natural names; an alias can
+//   collide with a real name.
 
 public actor Pseudonymizer {
 
-    /// Ergebnis eines Maskier-Laufs inklusive Rueckuebersetzung.
+    /// Result of a masking run, including the mapping for restoring.
     public struct MaskingOutcome: Sendable {
         public let content: String
-        /// Ersatzform -> Klarwert, gueltig fuer GENAU diese Anfrage.
+        /// Replacement form to original value, valid for this request only.
         public let mapping: [String: String]
-        /// Treffer je Kategorie (Grundlage der Befunde).
+        /// Hits per category, the basis for the findings.
         public let counts: [PseudonymCategory: Int]
-        /// Anteil Tokens an den Inhaltswoertern nach der Maskierung.
+        /// Ratio of tokens to whitespace-separated words after masking.
         public let density: Double
     }
 
@@ -43,13 +41,12 @@ public actor Pseudonymizer {
         self.allowSet = Set((policy.allowlist ?? []).map { Self.canonicalize($0) })
     }
 
-    // MARK: - Maskierung
+    // MARK: - Masking
 
-    /// Maskiert Text und liefert die Zuordnung fuer den Rueckweg mit.
+    /// Masks text and returns the mapping for the response path.
     ///
-    /// - Parameter sparingQuery: die Nutzerfrage. Bei `keepQueriedEntity` bleiben
-    ///   Personen, die darin selbst genannt sind, Klartext (Korrelations-Grenze:
-    ///   der Empfaenger kennt sie ohnehin) — maskiert wird die Masse der anderen.
+    /// - Parameter sparingQuery: The user's question. With `keepQueriedEntity`,
+    ///   people named in it stay in cleartext; the recipient knows them anyway.
     public func mask(_ text: String, sparingQuery: String? = nil) async -> MaskingOutcome {
         guard !text.isEmpty else {
             return MaskingOutcome(content: text, mapping: [:], counts: [:], density: 0)
@@ -69,7 +66,7 @@ public actor Pseudonymizer {
             return true
         }
 
-        // Rechts-nach-links ersetzen, damit fruehere Ranges gueltig bleiben.
+        // Replace right to left so earlier ranges stay valid.
         for hit in hits.sorted(by: { $0.range.location > $1.range.location }) {
             guard let range = Range(hit.range, in: result) else { continue }
             let token = await tokenFor(hit)
@@ -78,16 +75,16 @@ public actor Pseudonymizer {
             result.replaceSubrange(range, with: replacement(for: token, category: hit.category))
         }
 
-        // Nachschlag-Durchgang: einmal gelernte Personen werden UEBERALL ersetzt,
-        // auch ohne Trigger ('Akte Mueller' im Titel, nachdem 'Herr Mueller' bekannt ist).
+        // Lookup pass: a person learned once is replaced everywhere, even without
+        // a trigger (`Akte Mueller` in a title after `Herr Mueller` is known).
         if policy.mode(for: .person) != .off {
             let known = await vault.personNames().sorted { $0.name.count > $1.name.count }
             for (name, token) in known where !name.isEmpty {
                 if allowSet.contains(name) { continue }
                 if isSpared(name, spared: spared) { continue }
-                // Guards: '[' davor schliesst aus, dass in bereits gesetzten Tokens
-                // ersetzt wird (Nachname 'Ort' vs. [Ort-1]); '-' danach schuetzt
-                // Kompositum-Namen vor Teil-Zerlegung.
+                // Guards: the `[` lookbehind keeps already inserted tokens intact
+                // (surname `Ort` vs. `[Ort-1]`); the `-` lookahead keeps
+                // hyphenated names from being split.
                 let pattern = "(?<![\\p{L}\\[])" + NSRegularExpression.escapedPattern(for: name) + "(?![\\p{L}-])"
                 guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
                 let ns = NSRange(result.startIndex..., in: result)
@@ -101,7 +98,7 @@ public actor Pseudonymizer {
             }
         }
 
-        // Rueckuebersetzung aufbauen: Token- UND Alias-Form auf den Klarwert.
+        // Token form and alias form both map to the original value.
         var mapping: [String: String] = [:]
         for token in usedTokens {
             guard let value = await vault.value(forToken: token), !value.isEmpty else { continue }
@@ -113,25 +110,24 @@ public actor Pseudonymizer {
                               density: Self.tokenDensity(of: result))
     }
 
-    /// Nur der maskierte Text.
+    /// Returns only the masked text.
     public func pseudonymize(_ text: String, sparingQuery: String? = nil) async -> String {
         await mask(text, sparingQuery: sparingQuery).content
     }
 
-    /// Rueckuebersetzung aus dem Vault-Wissen. Fuer den Antwortpfad ist
-    /// `MaskingSession.unmask` vorzuziehen — sie traegt exakt die Zuordnung
-    /// DIESER Anfrage und ist damit unabhaengig vom Vault-Zustand.
+    /// Restores from the vault's mappings. On the response path prefer
+    /// `MaskingSession.unmask`, which does not depend on vault state.
     public func restore(_ text: String) async -> String { await vault.restore(text) }
 
     public func mappings() async -> [(token: String, value: String, category: String)] {
         await vault.allEntries()
     }
 
-    // MARK: - Dichte-Waechter
+    // MARK: - Density guard
 
-    /// Anteil der Tokens an den Inhaltswoertern. Ab `policy.effectiveMaxDensity`
-    /// gilt ein Text als semantisch entkernt.
-    /// (Alias-Ersetzungen zaehlen bewusst nicht: sie erhalten die Lesbarkeit.)
+    /// Ratio of tokens to whitespace-separated words. Above
+    /// `policy.effectiveMaxDensity` a text counts as semantically hollowed out.
+    /// Alias replacements are not counted because they keep the text readable.
     public static func tokenDensity(of text: String) -> Double {
         let words = text.split(whereSeparator: { $0.isWhitespace }).count
         guard words > 0 else { return 0 }
@@ -140,16 +136,16 @@ public actor Pseudonymizer {
         return Double(tokens) / Double(words)
     }
 
-    // MARK: - Alias-Modus (Personen)
+    // MARK: - Alias mode (persons)
 
-    /// Deterministischer, klar generischer Alias: [Person-1] -> 'Alex A.'
+    /// Deterministic, clearly generic alias: `[Person-1]` becomes `Alex A.`
     public static func aliasName(forToken token: String) -> String? {
         guard token.hasPrefix("[Person-"), token.hasSuffix("]"),
               let n = Int(token.dropFirst("[Person-".count).dropLast()), n >= 1 else { return nil }
         let first = aliasFirstNames[(n - 1) % aliasFirstNames.count]
         let letterIndex = (n - 1) % 26
         let letter = Character(UnicodeScalar(UInt8(65 + letterIndex)))
-        // Ab der zweiten Runde eine Ziffer anhaengen, damit Aliasse eindeutig bleiben.
+        // From the second round on, append the round number so aliases stay unique.
         let round = (n - 1) / aliasFirstNames.count
         return round == 0 ? "\(first) \(letter)." : "\(first) \(letter).\(round)"
     }
@@ -168,7 +164,7 @@ public actor Pseudonymizer {
         "Ulf", "Vera", "Wim", "Xenia", "Yara", "Zoe",
     ]
 
-    // MARK: - Query-Schonung (keepQueriedEntity)
+    // MARK: - Query sparing (keepQueriedEntity)
 
     private func sparedPersonKeys(query: String?) async -> Set<String> {
         guard policy.effectiveKeepQueriedEntity, let query, !query.isEmpty else { return [] }
@@ -179,7 +175,7 @@ public actor Pseudonymizer {
             spared.insert(canon)
             if let last = canon.split(separator: " ").last { spared.insert(String(last)) }
         }
-        // Auch bereits bekannte Vault-Namen, die in der Anfrage stehen.
+        // Also spare names already in the vault that appear in the query.
         let q = query.lowercased()
         for (name, _) in await vault.personNames() where !name.isEmpty {
             if q.range(of: "(?<!\\p{L})" + NSRegularExpression.escapedPattern(for: name) + "(?!\\p{L})",
@@ -202,7 +198,7 @@ public actor Pseudonymizer {
         let canonical = hit.category.rawValue + "|" + Self.canonicalize(hit.value)
         if hit.category == .person {
             let words = Self.canonicalize(hit.value).split(separator: " ").map(String.init)
-            // Nachnamen-Verkettung: 'Frau Schmidt' und 'Anna Schmidt' -> EIN Token.
+            // Surname linking: `Frau Schmidt` and `Anna Schmidt` share one token.
             if words.count == 1, let linked = await vault.personToken(forSurname: words[0]) {
                 await vault.registerAlias(canonical: canonical, value: "", token: linked, category: .person)
                 return linked
@@ -210,14 +206,15 @@ public actor Pseudonymizer {
             if words.count > 1 {
                 if let link = await vault.personLink(forSurname: words[words.count - 1]) {
                     if link.isBareSurname {
-                        // Bisher nur 'Frau Schmidt' bekannt -> voller Name gehoert dazu.
+                        // The vault only has the bare surname (`Frau Schmidt`), so
+                        // the full name joins that token.
                         await vault.registerAlias(canonical: canonical, value: hit.value,
                                                   token: link.token, category: .person)
                         return link.token
                     }
-                    // Ein ANDERER voller Name mit gleichem Nachnamen existiert bereits
-                    // (Anna Schmidt vs. Bernd Schmidt) -> eigenes Token, KEIN
-                    // Nachnamen-Alias mehr (der Nachname ist jetzt mehrdeutig).
+                    // Another full name with the same surname exists (Anna Schmidt
+                    // vs. Bernd Schmidt): separate token and no surname alias,
+                    // because the surname is ambiguous.
                     return await vault.token(for: hit.value, canonical: canonical,
                                              category: .person, aliasCanonicals: [])
                 }
@@ -236,16 +233,16 @@ public actor Pseudonymizer {
             .joined(separator: " ")
     }
 
-    // MARK: - Deterministische Erkennung (rein, testbar)
+    // MARK: - Deterministic detection (pure, testable)
 
     struct Detection {
-        let range: NSRange       // Ersetzungs-Range im Ursprungstext
-        let value: String        // erkannter Klarwert (bei Personen OHNE Anrede)
+        let range: NSRange       // replacement range in the source text
+        let value: String        // detected value (persons: without honorific)
         let category: PseudonymCategory
     }
 
-    /// Erkennt Kandidaten in Prioritaetsreihenfolge und loest Ueberlappungen auf
-    /// (fruehere Kategorie gewinnt). Denylist zuerst — expliziter Nutzerwille.
+    /// Detects candidates in priority order; on overlap the earlier category
+    /// wins. The denylist comes first because it is explicit user intent.
     static func detect(in text: String, denylist: [String] = [],
                        strictChains: Bool = false) -> [Detection] {
         var raw: [Detection] = []
@@ -275,7 +272,7 @@ public actor Pseudonymizer {
         }
     }
 
-    /// Nutzer-kuratierte Begriffe: ganze Woerter/Phrasen, case-insensitiv.
+    /// User-curated terms: whole words or phrases, case-insensitive.
     private static func denylistMatches(in text: String, terms: [String]) -> [Detection] {
         var out: [Detection] = []
         for term in terms where !term.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -283,8 +280,8 @@ public actor Pseudonymizer {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { continue }
             let ns = NSRange(text.startIndex..., in: text)
             for m in regex.matches(in: text, range: ns) where Range(m.range, in: text) != nil {
-                // Wert auf den KONFIGURIERTEN Begriff normieren, damit alle
-                // Schreibweisen EIN Token bekommen.
+                // Normalize the value to the configured term so every spelling
+                // gets the same token.
                 out.append(Detection(range: m.range, value: term, category: .custom))
             }
         }
@@ -293,18 +290,18 @@ public actor Pseudonymizer {
 
     private static func phoneMatches(in text: String) -> [Detection] {
         matches(phoneRegex, in: text, category: .tel).filter { d in
-            // Mindestens 7 Ziffern — filtert PLZ-Reste, Hausnummern, Kurz-Zahlen.
+            // At least 7 digits: drops postal code fragments and house numbers.
             d.value.unicodeScalars.filter { CharacterSet.decimalDigits.contains($0) }.count >= 7
         }
     }
 
-    /// Anrede-/Titel-getriggerte Personen: 'Herr Mueller', 'Frau Dr. Anna Schmidt'.
-    /// Ersetzt wird NUR der Name (Capture-Gruppe) — die Anrede bleibt lesbar.
+    /// Persons triggered by an honorific or title (`Herr Mueller`,
+    /// `Frau Dr. Anna Schmidt`). Only the name is replaced; the honorific stays.
     ///
-    /// Im Deutschen ist JEDES Substantiv grossgeschrieben — die rohe Capture frisst
-    /// sonst Folgewoerter ('Herrn Mueller Bescheid') und vergiftet den Vault mit
-    /// Muell-Nachnamen ('bescheid', 'montag', 'gmbh'), die der Nachschlag-Durchgang
-    /// dann ueberall ersetzt. Deshalb wird die Capture in Code beschnitten.
+    /// German capitalizes every noun, so the raw capture swallows following
+    /// words (`Herrn Mueller Bescheid`) and would fill the vault with junk
+    /// surnames (`bescheid`, `montag`, `gmbh`) that the lookup pass then replaces
+    /// everywhere. The capture is therefore trimmed in code.
     private static func honorificPersons(in text: String) -> [Detection] {
         let ns = NSRange(text.startIndex..., in: text)
         return honorificRegex.matches(in: text, range: ns).compactMap { m in
@@ -316,18 +313,17 @@ public actor Pseudonymizer {
             if keep == words.count {
                 return Detection(range: nameRange, value: raw, category: .person)
             }
-            // Range auf die behaltenen Woerter verkuerzen (alle Separatoren sind
-            // einzelne \s-Zeichen — Laenge == Laenge der mit " " gejointen Woerter).
+            // Shorten the range to the kept words. All separators are single `\s`
+            // characters, so the length equals that of the words joined by " ".
             let kept = words.prefix(keep).joined(separator: " ")
             let trimmed = NSRange(location: nameRange.location, length: (kept as NSString).length)
             return Detection(range: trimmed, value: kept, category: .person)
         }
     }
 
-    /// Wie viele der Woerter bilden wirklich einen Personennamen? `nil` = gar keiner
-    /// (Firma oder reines Stopwort). Regel: Wort n+1 gehoert nur dazu, wenn alle
-    /// Woerter 1...n Lexikon-Vornamen sind; Firmen-Suffixe und Nachnamen-Stopwoerter
-    /// beenden bzw. verwerfen die Kette.
+    /// How many of the words form a person name; `nil` means none. Word n+1
+    /// belongs to the name only if words 1...n are all lexicon first names. A
+    /// company suffix rejects the chain, a surname stop word ends it.
     private static func personWordCount(_ words: [String]) -> Int? {
         guard let first = words.first else { return nil }
         if corporateSuffixes.contains(first.lowercased()) { return nil }
@@ -335,7 +331,7 @@ public actor Pseudonymizer {
         var keep = 1
         while keep < words.count {
             let next = words[keep].lowercased()
-            if corporateSuffixes.contains(next) { return nil }   // 'Acme GmbH' = Firma
+            if corporateSuffixes.contains(next) { return nil }   // 'Acme GmbH' = company
             if surnameStopwords.contains(next) { break }          // 'Mueller Bescheid'
             guard firstNames.contains(words[keep - 1].lowercased()) else { break }
             keep += 1
@@ -343,13 +339,13 @@ public actor Pseudonymizer {
         return keep
     }
 
-    /// Firmen-Suffixe — eine Kette mit so einem Wort ist eine FIRMA, keine Person.
+    /// Company suffixes: a chain containing one is a company, not a person.
     private static let corporateSuffixes: Set<String> = [
         "gmbh", "mbh", "ag", "kg", "ug", "ohg", "gbr", "se", "co", "inc", "ltd", "llc",
     ]
 
-    /// Woerter, die (grossgeschrieben) auf einen Namen folgen koennen, aber praktisch
-    /// nie Nachnamen sind — Wochentage, Monate, Kanzlei-Alltagsbegriffe.
+    /// Capitalized words that can follow a name but are practically never
+    /// surnames: weekdays, months, everyday law-office terms.
     private static let surnameStopwords: Set<String> = [
         "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag", "sonntag",
         "januar", "februar", "märz", "april", "mai", "juni", "juli", "august",
@@ -358,15 +354,15 @@ public actor Pseudonymizer {
         "ende", "anfang", "morgen", "gestern", "heute", "uhr", "mitte",
     ]
 
-    /// Lexikon-getriggerte Personen: 'Anna Schmidt' — nur wenn das ERSTE Wort ein
-    /// bekannter Vorname ist. Deutsche Substantiv-Grossschreibung loest so nie aus.
+    /// Persons triggered by the lexicon: `Anna Schmidt`, only if the first word
+    /// is a known first name, so German noun capitalization alone never triggers.
     private static func lexiconPersons(in text: String) -> [Detection] {
         let ns = NSRange(text.startIndex..., in: text)
         return namePairRegex.matches(in: text, range: ns).compactMap { m in
             guard let first = Range(m.range(at: 1), in: text) else { return nil }
             guard firstNames.contains(text[first].lowercased()) else { return nil }
             guard let second = Range(m.range(at: 2), in: text) else { return nil }
-            // 'Anna GmbH' ist eine Firma, 'Anna Montag' ein Termin-Artefakt.
+            // `Anna GmbH` is a company, `Anna Montag` an appointment artifact.
             let surname = text[second].lowercased()
             guard !corporateSuffixes.contains(surname), !surnameStopwords.contains(surname) else { return nil }
             guard let full = Range(m.range, in: text) else { return nil }
@@ -374,9 +370,9 @@ public actor Pseudonymizer {
         }
     }
 
-    /// NUR Profil 'streng': ALLE Ketten aus 2 grossgeschriebenen Woertern — ausser sie
-    /// beginnen mit einem Funktionswort. Bewusst falsch-positiv-freudig (Privatsphaere
-    /// vor Praezision); der Dichte-Waechter macht die Kosten sichtbar.
+    /// Profile "streng" only: every chain of two capitalized words that does not
+    /// start with a function word or end in a stop word. Deliberately prone to
+    /// false positives; the density guard reports the cost.
     private static func chainPersons(in text: String) -> [Detection] {
         let ns = NSRange(text.startIndex..., in: text)
         return namePairRegex.matches(in: text, range: ns).compactMap { m in
@@ -391,7 +387,7 @@ public actor Pseudonymizer {
         }
     }
 
-    /// Funktionswoerter/Satzanfaenge, die im streng-Modus KEINE Namens-Kette einleiten.
+    /// Function words and sentence openers that never start a name chain.
     private static let chainStopwords: Set<String> = [
         "der", "die", "das", "den", "dem", "des", "ein", "eine", "einer", "einem",
         "einen", "eines", "im", "am", "um", "beim", "vom", "zum", "zur", "nach",
@@ -402,45 +398,47 @@ public actor Pseudonymizer {
         "meine", "sein", "seine", "ihr", "ihre", "unser", "unsere", "the", "a", "an",
     ]
 
-    // MARK: - Muster
+    // MARK: - Patterns
 
-    /// Erkennt ausgelieferte Tokens (fuer den Dichte-Waechter).
+    /// Matches emitted tokens (for the density guard).
     private static let tokenRegex = try! NSRegularExpression(
         pattern: #"\[(?:Person|Mail|Tel|IBAN|Adresse|Ort|Begriff)-\d+\]"#)
 
     private static let mailRegex = try! NSRegularExpression(
         pattern: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
 
-    /// Case-insensitiv: auch "de22..." ist eine IBAN.
+    /// Case-insensitive: "de22..." is an IBAN too.
     private static let ibanRegex = try! NSRegularExpression(
         pattern: #"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b"#,
         options: [.caseInsensitive])
 
-    /// +49 170 1234567 · 0170/1234567 · (030) 123456 — Punkte bewusst KEIN Trenner,
-    /// damit Datumsangaben (01.02.2026) nie matchen. Ziffern-Minimum prueft der Filter.
+    /// Matches `+49 170 1234567`, `0170/1234567`, `(030) 123456`. Dots are not
+    /// separators, so dates (01.02.2026) never match. `phoneMatches` enforces
+    /// the digit minimum.
     private static let phoneRegex = try! NSRegularExpression(
         pattern: #"(?<![\d.])(?:\+\d{1,3}[\s/-]?(?:\(0\)[\s/-]?)?\d{2,4}|\(0\d{1,4}\)|0\d{1,4})(?:[\s/-]?\d{2,}){1,4}\b"#)
 
-    /// Hauptstrasse 5 · Bahnhofstr. 5 · Berliner Strasse 12a — Kompositum ODER Zwei-Wort-Form.
+    /// Matches `Hauptstrasse 5`, `Bahnhofstr. 5`, `Berliner Strasse 12a`:
+    /// compound or two-word form.
     private static let streetRegex = try! NSRegularExpression(
         pattern: #"\b(?:\p{Lu}[\p{L}-]*(?:straße|strasse|str\.|weg|allee|platz|gasse|ring|damm|ufer)|\p{Lu}[\p{L}-]+\s+(?:Straße|Strasse|Str\.|Weg|Allee|Platz|Gasse|Ring|Damm|Ufer))\s+\d+\s?[a-z]?\b"#)
 
-    /// OHNE den Lookahead wuerde jede 5-stellige Zahl vor einem grossgeschriebenen
-    /// Wort maskiert — 'Streitwert 50000 Euro' wurde zu [Ort-1]. Betraege und
-    /// Einheiten bleiben Klartext.
+    /// Postal code plus city. The lookahead keeps amounts and units in cleartext;
+    /// without it `Streitwert 50000 Euro` would be masked as `[Ort-1]`.
     private static let plzCityRegex = try! NSRegularExpression(
         pattern: #"\b\d{5}\s+(?!(?:Euro\b|EUR\b|CHF\b|USD\b|GBP\b|Dollar\b|Cent\b|Prozent\b|Punkte?\b|Stück\b|Seiten\b|Zeilen\b|Zeichen\b|Mitarbeiter\b|Einwohner\b|Kilometer\b|Meter\b|Tonnen\b|Kilo\b))\p{Lu}[\p{L}-]+\b"#)
 
-    /// Anreden/Titel (wiederholbar: 'Frau Dr.'), danach 1-3 grossgeschriebene Namensteile.
+    /// Honorifics and titles (repeatable: `Frau Dr.`) followed by one to three
+    /// capitalized name parts.
     private static let honorificRegex = try! NSRegularExpression(
         pattern: #"\b(?:(?:Herrn?|Frau|Dr\.|Prof\.|RAin|RA|Rechtsanwältin|Rechtsanwalt|Mandantin|Mandant|Kollegin|Kollege|Richterin|Richter|Notarin|Notar|StB|WP)\s+)+(\p{Lu}[\p{L}'-]+(?:\s\p{Lu}[\p{L}'-]+){0,2})"#)
 
     private static let namePairRegex = try! NSRegularExpression(
         pattern: #"\b(\p{Lu}[\p{L}'-]+)\s(\p{Lu}[\p{L}'-]+)\b"#)
 
-    /// Haeufige Vornamen (DE + international) fuer den Lexikon-Trigger. Bewusst als
-    /// Positiv-Liste: lieber einen exotischen Namen verpassen (der Anrede-Trigger
-    /// faengt ihn meist) als deutsche Substantive fluten.
+    /// Common first names for the lexicon trigger. A positive list on purpose:
+    /// missing an unusual name (the honorific trigger usually catches it) is
+    /// better than matching German nouns en masse.
     static let firstNames: Set<String> = [
         "alexander", "andrea", "andreas", "angelika", "anna", "anne", "anton", "antje",
         "ayse", "barbara", "bernd", "birgit", "brigitte", "carlos", "carsten", "charlotte",

@@ -4,25 +4,23 @@
 import Foundation
 import GatewayCore
 
-// MARK: - PII-Stufe der Input Firewall
+// MARK: - PII stage of the input firewall
 //
-// Das Gateway ist eine KLAMMER, kein Durchgangsknoten: auf dem Hinweg werden
-// Klardaten maskiert, auf dem Rueckweg wieder eingesetzt. Der Provider sieht
-// durchgehend nur Platzhalter; der Nutzer sieht durchgehend seine echten Daten.
+// The gateway runs a masking round trip: original values are masked on the
+// request path and restored on the response path. The provider only ever sees
+// placeholders, the user only ever sees the real data.
 //
-// Reihenfolge im Pfad: NACH dem Injection-Scan, VOR der Cache-Schluessel-Bildung.
-// Das ist kein Detail — der Cache-Schluessel darf keine Klardaten enthalten, und
-// nach der Maskierung werden Anfragen, die sich nur in Namen unterscheiden,
-// identisch. Datenschutz und Trefferquote ziehen hier in dieselbe Richtung.
+// The stage runs after the injection scan and before the cache key is built.
+// The cache key must not contain original values, and after masking, requests
+// that differ only in names become identical, which also raises the hit rate.
 
-/// Die Rueckuebersetzung EINER Anfrage.
+/// The mapping for restoring one request.
 ///
-/// Bewusst anfragegebunden statt aus dem Vault gelesen: die Antwort wird mit
-/// exakt der Zuordnung zurueckuebersetzt, die den Prompt maskiert hat — auch
-/// wenn der Vault sich nebenlaeufig weiterentwickelt. Das macht den Rueckweg
-/// unabhaengig vom globalen Zustand und mehrmandantensicher.
+/// Bound to the request instead of read from the vault: the response is
+/// restored with exactly the mapping that masked the prompt, independent of
+/// concurrent vault changes and safe across tenants.
 public struct MaskingSession: Sendable, Codable, Equatable {
-    /// Ersatzform (Token ODER Alias) -> Klarwert.
+    /// Replacement form (token or alias) to original value.
     public let mapping: [String: String]
 
     public init(mapping: [String: String]) { self.mapping = mapping }
@@ -31,10 +29,10 @@ public struct MaskingSession: Sendable, Codable, Equatable {
 
     public var isEmpty: Bool { mapping.isEmpty }
 
-    /// Setzt Klardaten in einer Modell-Antwort wieder ein.
+    /// Restores original values in a model response.
     ///
-    /// Laengste Ersatzform zuerst — sonst zerlegt eine kuerzere Form eine
-    /// laengere (relevant bei Alias-Namen, die einander praefixen koennen).
+    /// Longest replacement form first, otherwise a shorter form splits a longer
+    /// one (alias names can be prefixes of each other).
     public func unmask(_ text: String) -> String {
         guard !mapping.isEmpty, !text.isEmpty else { return text }
         var out = text
@@ -46,20 +44,20 @@ public struct MaskingSession: Sendable, Codable, Equatable {
     }
 }
 
-/// Ergebnis des Hinwegs: was weitergereicht wird und wie es zurueckuebersetzt wird.
+/// Result of the request path: what is forwarded and how to restore it.
 public struct PIIOutcome: Sendable {
     public let scan: ScanResult
     public let session: MaskingSession
-    /// Anteil Tokens an den Inhaltswoertern nach der Maskierung.
+    /// Ratio of tokens to whitespace-separated words after masking.
     public let density: Double
 
-    /// Der maskierte Inhalt — das, was den Provider erreichen darf.
+    /// The masked content, which is what may reach the provider.
     public var maskedContent: String { scan.content }
 }
 
 public actor PIIGate: ContentScanner {
 
-    /// Befund-ID des Dichte-Waechters.
+    /// Rule ID of the density guard.
     public static let ruleDensityExceeded: RuleID = "PII-900"
 
     public nonisolated let stageName = "pii"
@@ -70,22 +68,21 @@ public actor PIIGate: ContentScanner {
         self.pseudonymizer = pseudonymizer
     }
 
-    /// Bequemer Weg: baut Vault und Gate aus einer Policy.
-    /// `baseDirectory == nil` -> reiner In-Memory-Betrieb (zustandslose Knoten).
+    /// Convenience initializer: builds vault and gate from a policy.
+    /// `baseDirectory == nil` means in-memory only (stateless nodes).
     public init(policy: PseudonymizationPolicy, baseDirectory: URL?, partition: String = "default") {
         let url = baseDirectory.map { PseudonymVault.url(baseDirectory: $0, partition: partition) }
         self.pseudonymizer = Pseudonymizer(vault: PseudonymVault(fileURL: url), policy: policy)
     }
 
-    // MARK: - Hinweg
+    // MARK: - Request path
 
-    /// Maskiert und liefert die Rueckuebersetzung mit. **Das ist der Weg fuer den
-    /// Anfragepfad** — `scan(_:trust:)` verwirft die Session und taugt nur, wo
-    /// keine Antwort zurueckkommt.
+    /// Masks the content and returns the session for restoring the response.
+    /// Use this on the request path; `scan(_:trust:)` discards the session and
+    /// only fits where no response comes back.
     ///
-    /// - Parameter sparingQuery: die Nutzerfrage. Wer darin selbst genannt ist,
-    ///   bleibt Klartext (der Empfaenger kennt den Namen ohnehin) — maskiert wird
-    ///   die Masse der anderen. Voller Qualitaetsgewinn ohne echten Mehr-Leak.
+    /// - Parameter sparingQuery: The user's question. With `keepQueriedEntity`,
+    ///   people named in it stay in cleartext; the recipient knows them anyway.
     public func mask(_ content: String, sparingQuery: String? = nil) async -> PIIOutcome {
         let policy = pseudonymizer.policy
         guard policy.enabled else {
@@ -96,9 +93,8 @@ public actor PIIGate: ContentScanner {
         var findings: [Finding] = []
         var raw = 0.0
 
-        // Ein PII-Treffer ist KEIN Verstoss — er wird behoben, indem maskiert wird.
-        // Deshalb Gewicht 0: der Befund steht im Audit, blockt aber nicht. Wer auf
-        // PII blocken will, setzt eine eigene Regel in der Policy.
+        // A PII hit is not a violation: masking resolves it. Weight 0 records the
+        // finding in the audit without blocking.
         for (category, count) in outcome.counts.sorted(by: { $0.key.rawValue < $1.key.rawValue }) {
             findings.append(Finding(
                 ruleID: category.ruleID,
@@ -109,8 +105,8 @@ public actor PIIGate: ContentScanner {
                 occurrences: count))
         }
 
-        // Dichte-Waechter: zu stark entkernter Text liefert schlechte Antworten.
-        // Nur `abstain` blockt — warn/trim bleiben sichtbar, aber folgenlos.
+        // Density guard: heavily masked text yields poor answers. Only `abstain`
+        // blocks; `warn` records the finding without consequences.
         if outcome.density > policy.effectiveMaxDensity {
             let blocks = policy.densityAction == .abstain
             if blocks { raw += 1.0 }
@@ -127,8 +123,8 @@ public actor PIIGate: ContentScanner {
             findings: findings,
             content: outcome.content,
             rawScore: raw,
-            // Provenienz gewichtet PII NICHT: eine IBAN ist in eigenen Notizen so
-            // schutzbeduerftig wie in fremder Post. Der Multiplikator bleibt neutral.
+            // Provenance does not weight PII: an IBAN in the user's own notes needs
+            // the same protection as one in third-party mail.
             trustMultiplier: 1.0,
             wasModified: outcome.content != content)
 
@@ -138,17 +134,17 @@ public actor PIIGate: ContentScanner {
 
     // MARK: - ContentScanner
 
-    /// Konformitaet fuer die generische Pipeline. **Verwirft die Session** —
-    /// im Anfragepfad `mask(_:sparingQuery:)` verwenden, sonst laesst sich die
-    /// Antwort nicht mehr zurueckuebersetzen.
+    /// Conformance for the generic pipeline. Discards the session, so use
+    /// `mask(_:sparingQuery:)` on the request path; otherwise the response
+    /// cannot be restored.
     public func scan(_ content: String, trust: SourceTrust) async -> ScanResult {
         await mask(content).scan
     }
 
-    // MARK: - Betrieb
+    // MARK: - Operations
 
-    /// Rueckuebersetzung aus dem Vault-Wissen (CLI/Report). Fuer den Antwortpfad
-    /// ist `MaskingSession.unmask` vorzuziehen.
+    /// Restores from the vault's mappings (CLI and reports). On the response
+    /// path prefer `MaskingSession.unmask`.
     public func restore(_ text: String) async -> String {
         await pseudonymizer.restore(text)
     }

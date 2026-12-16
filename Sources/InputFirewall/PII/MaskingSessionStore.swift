@@ -3,48 +3,28 @@
 
 import Foundation
 
-// MARK: - Die Klammer ueber laengere Vorgaenge
+// MARK: - Masking round trip for long-running requests
 //
-// `MaskingSession` traegt die Rueckuebersetzung EINER Anfrage. Im Proxy-Betrieb
-// lebt sie auf dem Stapel: maskieren, Modell fragen, de-maskieren, fertig —
-// Millisekunden.
+// In proxy mode a `MaskingSession` lives on the stack for milliseconds. When an
+// agent loop or a human approval sits between masking and unmasking (minutes to
+// hours), the session is parked here. See docs/architecture.md.
 //
-// Im Zielbild liegen zwischen Maskierung und De-Maskierung aber Router,
-// Context Orchestrator, n Iterationen Agent Loop, Output Guardrails und bei
-// hohem Risiko eine MENSCHLICHE FREIGABE. Das sind Minuten bis Stunden. Eine
-// lokale Variable traegt das nicht; ein selbstgebautes Dictionary traegt es
-// auch nicht, weil ihm Frist, Deckel und Partitionsbindung fehlen.
-//
-// VIER FESTLEGUNGEN (docs/DECISIONS.md), die den Entwurf bestimmen:
-//
-// 1. **Nur im Speicher, niemals persistiert.** Die Zuordnung ist Klartext-PII.
-//    Sie auf Platte zu schreiben machte ausgerechnet die Komponente, die PII
-//    vom Provider fernhaelt, zu deren dauerhaftem Speicher — dasselbe
-//    Argument, das `AuditEvent` payload-frei haelt. Diese Datei fasst deshalb
-//    kein Dateisystem an, und das ist kein Versaeumnis.
-// 2. **Verlust ist sichtbar, nicht still.** Fehlt die Zuordnung, liefert der
-//    Speicher `nil`. Der Aufrufer nimmt dann `MaskingSession.empty`, und die
-//    Antwort geht MIT Platzhaltern hinaus. Nicht raten, und nicht ersatzweise
-//    aus dem globalen Vault aufloesen — das waere der mehrmandantenunsichere
-//    Rueckweg, den `MaskingSession` gerade vermeidet. Der Nutzer sieht
-//    `[Person-1]` und meldet es.
-// 3. **Der Zugriff ist an die Partition gebunden**, nicht nur an die
-//    `correlationID`. Eine UUID zu raten ist unwahrscheinlich; die Bindung
-//    kostet nichts und schliesst die Klasse aus.
-// 4. **Zwei Fristen.** Der Default ist kurz und deckt den Auto-Execute-Pfad.
-//    Wer in die menschliche Freigabe geht, verlaengert ausdruecklich. Eine
-//    einzige Frist, die beides abdeckt, hielte Klardaten stundenlang fuer JEDE
-//    Anfrage vor.
+// - In memory only: the mapping is cleartext PII and is never persisted.
+// - Loss is visible: a missing mapping yields `nil` and the response goes out
+//   with placeholders. No fallback to the global vault, which is not safe
+//   across tenants.
+// - Access is bound to the partition, not only to the `correlationID`.
+// - Two TTLs: a short default and an explicit extension for human approval, so
+//   cleartext is not held for hours for every request.
 
 public struct MaskingSessionPolicy: Sendable, Equatable {
-    /// Regelfall: der Vorgang laeuft durch, niemand wartet auf einen Menschen.
+    /// Default TTL in seconds, for requests that do not wait for a person.
     public var timeToLive: TimeInterval
-    /// Nach ausdruecklicher Verlaengerung — der Freigabe-Pfad.
+    /// TTL in seconds after an explicit extension (human approval path).
     public var extendedTimeToLive: TimeInterval
-    /// Obergrenze. Wird sie erreicht, laeuft etwas falsch: im Normalbetrieb
-    /// gibt der Antwortpfad jede Zuordnung wieder frei, lange bevor die Frist
-    /// greift. Der Deckel ist der Schutz davor, dass ein vergessenes
-    /// `close` zum Speicherleck mit Klardaten wird.
+    /// Upper bound on parked sessions. The response path normally releases every
+    /// mapping long before its TTL; the cap keeps a forgotten `close` from
+    /// becoming a memory leak of cleartext.
     public var maxSessions: Int
 
     public init(timeToLive: TimeInterval = 900,
@@ -75,13 +55,10 @@ public actor MaskingSessionStore {
 
     public func count() -> Int { entries.count }
 
-    // MARK: Ablegen
+    // MARK: Park
 
-    /// Parkt die Zuordnung einer Anfrage.
-    ///
-    /// Eine leere Zuordnung wird nicht abgelegt: es gibt nichts
-    /// zurueckzuuebersetzen, und `MaskingSession.empty` ist ohnehin die
-    /// Identitaet. Das haelt den Speicher frei von Eintraegen ohne Zweck.
+    /// Parks the mapping of a request. An empty mapping is not stored: there is
+    /// nothing to restore.
     public func park(_ session: MaskingSession,
                      correlationID: String,
                      partition: String,
@@ -93,17 +70,14 @@ public actor MaskingSessionStore {
         evictIfNeeded()
     }
 
-    // MARK: Holen
+    // MARK: Look up
 
-    /// Liefert die Zuordnung, oder `nil`.
+    /// Returns the mapping, or `nil`. Non-consuming, because a response stream
+    /// needs the mapping for its whole lifetime; release it with `close`.
     ///
-    /// Nicht verbrauchend: ein Antwortstrom braucht sie ueber seine ganze
-    /// Laufzeit. Freigegeben wird ausdruecklich mit `close`.
-    ///
-    /// `nil` bedeutet immer dasselbe — unbekannt, abgelaufen oder fremde
-    /// Partition. Die Faelle werden bewusst nicht unterschieden: ein Aufrufer
-    /// soll aus der Antwort nicht ablesen koennen, ob es eine `correlationID`
-    /// gibt, die ihm nicht gehoert.
+    /// `nil` covers unknown, expired, and foreign partition alike, so a caller
+    /// cannot learn whether a `correlationID` exists that belongs to someone
+    /// else.
     public func session(correlationID: String,
                         partition: String,
                         now: Date = Date()) -> MaskingSession? {
@@ -113,11 +87,10 @@ public actor MaskingSessionStore {
         return entry.session
     }
 
-    /// Verlaengert auf die lange Frist — der Vorgang geht in die menschliche
-    /// Freigabe. Liefert `false`, wenn nichts (mehr) zu verlaengern war.
-    ///
-    /// Ausdruecklich und nicht automatisch: wer Klardaten stundenlang vorhalten
-    /// laesst, soll das an einer Stelle im Code tun, die man findet.
+    /// Extends the session to the long TTL because the request enters human
+    /// approval. Returns `false` if there was nothing left to extend. Explicit
+    /// rather than automatic, so that holding cleartext for hours happens at a
+    /// call site that is easy to find.
     @discardableResult
     public func extend(correlationID: String,
                        partition: String,
@@ -129,8 +102,8 @@ public actor MaskingSessionStore {
         return true
     }
 
-    /// Gibt die Zuordnung frei. Der Regelweg, sobald die Antwort draussen ist —
-    /// die Frist ist der Notnagel, nicht der Plan.
+    /// Releases the mapping. This is the normal path once the response is out;
+    /// the TTL is only the fallback.
     public func close(correlationID: String, partition: String) {
         guard let entry = entries[correlationID], entry.partition == partition else { return }
         entries.removeValue(forKey: correlationID)
@@ -138,18 +111,14 @@ public actor MaskingSessionStore {
 
     public func removeAll() { entries.removeAll() }
 
-    // MARK: Fristen und Deckel
+    // MARK: TTL and cap
 
     private func expire(now: Date) {
         entries = entries.filter { $0.value.expiresAt > now }
     }
 
-    /// Verdraengt die Eintraege, deren Frist am naechsten liegt.
-    ///
-    /// Verdraengung ist hier schmerzhafter als beim Cache: ein verlorener
-    /// Eintrag heisst Platzhalter beim Nutzer. Sie bleibt trotzdem richtig —
-    /// unbegrenztes Wachstum mit Klardaten waere schlimmer als eine sichtbar
-    /// unvollstaendige Antwort.
+    /// Evicts the entries closest to expiry. A lost entry means placeholders in
+    /// the user's response, but unbounded growth of cleartext would be worse.
     private func evictIfNeeded() {
         guard policy.maxSessions > 0 else { entries.removeAll(); return }
         while entries.count > policy.maxSessions {

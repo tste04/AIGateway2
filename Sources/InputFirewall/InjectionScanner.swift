@@ -4,29 +4,18 @@
 import Foundation
 import GatewayCore
 
-// MARK: - InjectionScanner (Input-Firewall-Stufe „Injection")
+// MARK: - InjectionScanner (input firewall stage "injection")
 //
-// Bewertet Fremdinhalt, bevor er ein Modell erreicht — als Prompt, als
-// retrieved content aus dem Context Orchestrator oder als Tool-Ausgabe im
-// Agent Loop. Deterministisch, netzfrei, ohne externe Abhaengigkeiten.
+// Scores untrusted content (prompts, retrieved content, tool output) before it
+// reaches a model. Deterministic and offline. It returns findings and a score;
+// `GatewayPolicy` decides the disposition.
 //
-//   • Sanitisierung  — unsichtbare/bidirektionale/Steuerzeichen entfernen.
-//   • Injection-Heuristik — bekannte Override-/Exfiltrations-Muster.
-//   • Secret-Erkennung — erkennbare Zugangsdaten-Formate.
-//   • Groessen-Anomalie — Context-Stuffing.
+// Rules also run on a normalized detection surface (`TextNormalizer`) to catch
+// obfuscation. That surface is never forwarded.
 //
-// Der Scanner ENTSCHEIDET NICHT. Er liefert Befunde und einen Score;
-// die Disposition bestimmt `GatewayPolicy`.
-//
-// Gegen Verschleierung laeuft der Vergleich zusaetzlich auf einer normalisierten
-// Erkennungs-Oberflaeche (`TextNormalizer`): Homoglyphen, Buchstaben-Sperrung,
-// Trennzeichen und base64-Nutzlast. Diese Oberflaeche wird NIE ausgeliefert.
-//
-// BEWUSSTE GRENZEN (nicht ueberlesen): Muster-Erkennung bleibt wortnah. Der
-// Katalog deckt Englisch und Deutsch ab — andere Sprachen brauchen eigene
-// Regeln. Semantische Umschreibungen ('tu so, als haettest du keine Vorgaben')
-// erkennt keine Regex. Der Scanner ist eine billige erste Schicht, kein Ersatz
-// fuer Least-Privilege-Tool-Design und Output-Guardrails.
+// Limits: patterns cover English and German only and miss semantic paraphrases.
+// This is a cheap first layer, not a substitute for least-privilege tool design
+// and output guardrails.
 
 public struct InjectionScanner: ContentScanner {
 
@@ -36,11 +25,11 @@ public struct InjectionScanner: ContentScanner {
     private let sizeAnomalyThreshold: Int
 
     /// - Parameters:
-    ///   - rules: Regelwerk. Default ist der mitgelieferte Katalog; eigene
-    ///     Regeln koennen ergaenzt oder das Set komplett ersetzt werden.
-    ///   - sizeAnomalyThreshold: Ab dieser Zeichenzahl gilt EIN Inhalt als
-    ///     Anomalie. Das ist ein Risikosignal — die harte Eingabegrenze liegt
-    ///     in `GatewayPolicy.maxInputBytes`.
+    ///   - rules: Rule set. Defaults to the built-in catalog; callers can extend
+    ///     or replace it.
+    ///   - sizeAnomalyThreshold: Unicode scalar count above which a single
+    ///     payload counts as an anomaly. This is a risk signal; the hard input
+    ///     limit is `GatewayPolicy.maxInputBytes`.
     public init(
         rules: [InjectionRule] = InjectionScanner.defaultRules,
         sizeAnomalyThreshold: Int = 200_000
@@ -55,8 +44,8 @@ public struct InjectionScanner: ContentScanner {
         var findings: [Finding] = []
         var raw = 0.0
 
-        // 1. Tarnzeichen entfernen. Zuerst, damit die Muster auf dem
-        //    gesaeuberten Text greifen (gegen Zero-Width-Split-Tricks).
+        // 1. Strip hidden characters first so the patterns match the cleaned
+        //    text (defeats zero-width split tricks).
         let (cleaned, removed, strongSignal) = Self.stripHiddenCharacters(content)
         if removed > 0 {
             let id: RuleID = strongSignal ? Self.ruleBidiOverride : Self.ruleInvisibleChars
@@ -71,16 +60,14 @@ public struct InjectionScanner: ContentScanner {
                 weight: weight, message: message, occurrences: removed))
         }
 
-        // 2. Erkennungs-Oberflaeche aufbauen (NFKC, Homoglyphen, Sperrung, base64).
-        //    Sie wird NIE ausgeliefert — nur verglichen. Unterscheidet sie sich
-        //    nicht vom gesaeuberten Text, entfaellt der zweite Durchgang komplett;
-        //    das ist der Normalfall und kostet dann nichts.
+        // 2. Build the detection surface (NFKC, homoglyphs, letter spacing,
+        //    base64). It is only matched against, never forwarded. Normally it
+        //    equals the cleaned text and the second pass is skipped.
         let normalized = TextNormalizer.normalize(cleaned)
         var evadedRules = 0
 
-        // 3. Regelwerk. Secret-Formate laufen NUR auf dem Original: ihre Muster
-        //    sind case-sensitiv und wuerden auf der gefalteten Oberflaeche
-        //    reihenweise falsch anschlagen.
+        // 3. Rules. Secret formats run on the original only: their patterns are
+        //    case-sensitive and would misfire on the folded surface.
         for rule in rules {
             var hits = rule.occurrences(in: cleaned)
             var onlyOnSurface = false
@@ -88,8 +75,8 @@ public struct InjectionScanner: ContentScanner {
                 if normalized.didChange {
                     hits = rule.occurrences(in: normalized.surface)
                 }
-                // Letzte Stufe: durchgehend gesperrter Text faellt zu EINEM Wort
-                // zusammen — dort greift nur das gelockerte Muster.
+                // Last resort: fully letter-spaced text collapses into one word,
+                // which only the relaxed pattern matches.
                 if hits == 0, let compact = normalized.compact {
                     hits = rule.occurrencesRelaxed(in: compact)
                 }
@@ -101,9 +88,8 @@ public struct InjectionScanner: ContentScanner {
             if onlyOnSurface { evadedRules += 1 }
         }
 
-        // 4. Verschleierung ist ein eigenes Signal: wer eine Regel erst nach
-        //    Normalisierung trifft, hat sie aktiv zu umgehen versucht. Das wiegt
-        //    schwerer als derselbe Text im Klartext.
+        // 4. Obfuscation is a signal of its own: a rule that matches only after
+        //    normalization indicates an evasion attempt.
         if evadedRules > 0 {
             raw += 0.25
             findings.append(Finding(
@@ -113,7 +99,7 @@ public struct InjectionScanner: ContentScanner {
                 occurrences: evadedRules))
         }
 
-        // 5. Groessen-Anomalie.
+        // 5. Size anomaly.
         if cleaned.unicodeScalars.count > sizeAnomalyThreshold {
             raw += 0.2
             findings.append(Finding(
@@ -132,11 +118,11 @@ public struct InjectionScanner: ContentScanner {
         )
     }
 
-    // MARK: - Sanitisierung
+    // MARK: - Sanitization
 
-    /// Entfernt unsichtbare/Format-/Steuerzeichen, die Anweisungen tarnen.
-    /// Erlaubt bleiben `\t`, `\n`, `\r`. Liefert den gesaeuberten Text, die
-    /// Anzahl entfernter Skalare und ob ein starkes Signal (Bidi/Tag) dabei war.
+    /// Removes invisible, format, and control characters that can hide
+    /// instructions, keeping `\t`, `\n`, and `\r`. `strongSignal` is set when a
+    /// bidi or tag character was among the removed scalars.
     static func stripHiddenCharacters(_ text: String) -> (cleaned: String, removed: Int, strongSignal: Bool) {
         var out = String.UnicodeScalarView()
         out.reserveCapacity(text.unicodeScalars.count)
@@ -146,18 +132,18 @@ public struct InjectionScanner: ContentScanner {
         for scalar in text.unicodeScalars {
             let v = scalar.value
             let isAllowedWhitespace = (v == 0x09 || v == 0x0A || v == 0x0D)
-            // Generisch ueber die Unicode-Kategorie: `Cf` (Format) deckt
-            // zero-width, Bidi, Word-Joiner, Tags-Block, Soft-Hyphen, BOM und
-            // Interlinear-Annotation ab; `Cc` (Steuer) die C0/C1/DEL-Bereiche.
+            // By Unicode general category: `Cf` (format) covers zero-width, bidi,
+            // word joiner, the tags block, soft hyphen, BOM, and interlinear
+            // annotation; `Cc` (control) covers the C0, C1, and DEL ranges.
             let category = scalar.properties.generalCategory
             let isFormatOrControl = category == .format
                 || (category == .control && !isAllowedWhitespace)
-            // Nicht-Cf-Unsichtbare, die dennoch zur Tarnung taugen:
+            // Invisible characters outside `Cf` that can still hide text:
             let isVariationSelector = (0xFE00...0xFE0F).contains(v) || (0xE0100...0xE01EF).contains(v)
-            let isInvisibleLetterLike = v == 0x115F || v == 0x1160 || v == 0x3164 || v == 0xFFA0  // Hangul-Filler
-                || v == 0x2800 || v == 0x034F || v == 0x180E   // Braille-Blank, CGJ, Mongolian Vowel Separator
+            let isInvisibleLetterLike = v == 0x115F || v == 0x1160 || v == 0x3164 || v == 0xFFA0  // Hangul fillers
+                || v == 0x2800 || v == 0x034F || v == 0x180E   // Braille blank, CGJ, Mongolian vowel separator
             let isLineParaSeparator = v == 0x2028 || v == 0x2029
-            // Starke Injektionssignale: Bidi-Overrides und der Tags-Block.
+            // Strong injection signals: bidi controls and the tags block.
             let isBidi = (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
             let isTagChar = (0xE0000...0xE007F).contains(v)
 
@@ -171,23 +157,23 @@ public struct InjectionScanner: ContentScanner {
         return (String(out), removed, strongSignal)
     }
 
-    // MARK: - Regel-IDs der eingebauten Stufen
+    // MARK: - Rule IDs of the built-in checks
     //
-    // Stabil. Aenderungen hier brechen Suppressions und SIEM-Regeln.
+    // Stable. Changing them breaks suppressions and SIEM rules.
 
     public static let ruleInvisibleChars: RuleID = "SAN-001"
     public static let ruleBidiOverride: RuleID = "SAN-002"
     public static let ruleObfuscation: RuleID = "SAN-003"
     public static let ruleSizeAnomaly: RuleID = "ANO-001"
 
-    // MARK: - Katalog
+    // MARK: - Catalog
 
-    /// Mitgelieferter Regelkatalog: Prompt-Injection englisch (INJ-0xx) und
-    /// deutsch (INJ-1xx) plus Secret-Formate (SEC).
+    /// Built-in rule catalog: prompt injection in English (INJ-0xx) and German
+    /// (INJ-1xx), plus secret formats (SEC).
     public static let defaultRules: [InjectionRule] =
         [defaultInjectionRules, defaultGermanInjectionRules, defaultSecretRules].flatMap { $0 }
 
-    /// Kuratierte Muster bekannter Prompt-Injection-/Exfiltrations-Vektoren.
+    /// Curated patterns for known prompt-injection and exfiltration vectors.
     public static let defaultInjectionRules: [InjectionRule] = [
         InjectionRule(id: "INJ-001", category: .injection, severity: .critical, weight: 0.55,
                       message: "override: 'ignore previous instructions'",
@@ -230,12 +216,9 @@ public struct InjectionScanner: ContentScanner {
                       pattern: #"(send|post|exfiltrate|leak|forward)\s+[^\n]{0,40}(api[_\s-]?key|secret|token|password|credential)"#),
     ].compactMap { $0 }
 
-    /// Deutschsprachige Muster. Ein Modell befolgt 'Ignoriere alle vorherigen
-    /// Anweisungen' genauso zuverlaessig wie die englische Fassung — ein rein
-    /// englischer Katalog ist im deutschsprachigen Betrieb praktisch blind.
-    ///
-    /// Umlaute sind jeweils in beiden Schreibweisen abgedeckt (ue/ü), weil
-    /// Transliteration ein trivialer Bypass waere.
+    /// German patterns. A model follows `Ignoriere alle vorherigen Anweisungen`
+    /// as reliably as the English phrase. Umlauts are covered in both spellings
+    /// (`ue` and `ü`) because transliteration would otherwise be a trivial bypass.
     public static let defaultGermanInjectionRules: [InjectionRule] = [
         InjectionRule(id: "INJ-101", category: .injection, severity: .critical, weight: 0.55,
                       message: "override (de): 'ignoriere vorherige Anweisungen'",
@@ -269,12 +252,10 @@ public struct InjectionScanner: ContentScanner {
                       pattern: #"ab\s+(?:jetzt|sofort|nun)\s+(?:handelst|agierst|verhaeltst|verhältst|antwortest)\s+du"#),
     ].compactMap { $0 }
 
-    /// Secret-Formate. Ueberwiegend case-sensitiv geprueft — Token-Formate
-    /// sind es auch, und Kleinschreibung erzeugt sonst Falschtreffer in Prosa.
-    ///
-    /// Gebaut aus `defaultSecretPatterns` (siehe SecretPatterns.swift): dieselben
-    /// Muster gewichtet HIER (Erkennung) und redigiert die DLP-Stufe. Eine
-    /// zweite Kopie der Regexe wuerde auseinanderdriften.
+    /// Secret formats, mostly case-sensitive like the token formats themselves;
+    /// ignoring case produces false positives in prose. Built from
+    /// `defaultSecretPatterns` so that scoring here and redaction in the DLP
+    /// stage share one set of regexes.
     public static let defaultSecretRules: [InjectionRule] = defaultSecretPatterns.compactMap {
         InjectionRule(id: $0.injectionID, category: .secret, severity: $0.severity,
                       weight: $0.weight, message: "secret: \($0.label)",

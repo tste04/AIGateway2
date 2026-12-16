@@ -4,17 +4,15 @@
 import Foundation
 import GatewayCore
 
-// MARK: - Regel
+// MARK: - Rule
 //
-// Oeffentlich und erweiterbar: jede Organisation hat eigene Muster (Codenamen,
-// interne Werkzeuge, Mandatsbezeichner). Ein versiegeltes Regelwerk zwingt
-// solche Faelle in einen Fork.
+// Public and extensible: every organization has its own patterns (code names,
+// internal tools, client matter IDs), and a sealed rule set would force a fork.
 
-/// Eine musterbasierte Erkennungsregel.
+/// A pattern-based detection rule.
 ///
-/// `NSRegularExpression` ist immutable und laut Dokumentation threadsicher —
-/// `@unchecked Sendable` ist damit gedeckt. Muster werden einmal kompiliert,
-/// nicht bei jedem Scan.
+/// `@unchecked Sendable` because `NSRegularExpression` is immutable and
+/// documented as thread-safe. Patterns are compiled once, not on every scan.
 public struct InjectionRule: @unchecked Sendable {
     public let id: RuleID
     public let category: FindingCategory
@@ -23,11 +21,11 @@ public struct InjectionRule: @unchecked Sendable {
     public let message: String
 
     private let regex: NSRegularExpression
-    /// Gelockerte Fassung fuer die entleerte Vergleichsform (siehe unten).
+    /// Relaxed variant for the compact comparison form (see `occurrencesRelaxed`).
     private let relaxedRegex: NSRegularExpression?
 
-    /// Schlaegt fehl (`nil`), wenn das Muster nicht kompiliert — eine kaputte
-    /// Regel darf den Scanner nicht zur Laufzeit ueberraschen.
+    /// Fails (`nil`) if the pattern does not compile, so a broken rule never
+    /// reaches a scan.
     public init?(
         id: RuleID,
         category: FindingCategory,
@@ -43,9 +41,9 @@ public struct InjectionRule: @unchecked Sendable {
             return nil
         }
         self.regex = regex
-        // Nur die Sequenz `\s+` wird zu `\s*` — NICHT ein einzelnes `\s`, denn
-        // das steht in Mustern auch innerhalb von Zeichenklassen (`[\s-]?`),
-        // wo die Ersetzung die Klasse zerstoeren wuerde (`[\s*-]?`).
+        // Only the sequence `\s+` becomes `\s*`. A single `\s` also appears inside
+        // character classes (`[\s-]?`), where the replacement would break the
+        // class (`[\s*-]?`).
         let relaxedPattern = pattern.replacingOccurrences(of: #"\s+"#, with: #"\s*"#)
         self.relaxedRegex = relaxedPattern == pattern
             ? nil
@@ -57,23 +55,22 @@ public struct InjectionRule: @unchecked Sendable {
         self.message = message
     }
 
-    /// Trefferanzahl im Text.
+    /// Number of matches in the text.
     public func occurrences(in text: String) -> Int {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.numberOfMatches(in: text, options: [], range: range)
     }
 
-    /// Trefferanzahl in der entleerten Vergleichsform ('ignoreallprevious...').
-    /// Nutzt das gelockerte Muster; ohne Wortabstaende im Muster gibt es keine
-    /// gelockerte Fassung und damit auch keinen Treffer.
+    /// Number of matches in the compact comparison form ("ignoreallprevious...").
+    /// A pattern without `\s+` has no relaxed variant and never matches here.
     public func occurrencesRelaxed(in text: String) -> Int {
         guard let relaxedRegex else { return 0 }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return relaxedRegex.numberOfMatches(in: text, options: [], range: range)
     }
 
-    /// Baut den Befund. Das Gewicht zaehlt EINMAL, unabhaengig von der
-    /// Trefferzahl — sonst kippt ein einziges wiederholtes Muster jeden Score.
+    /// Builds the finding. The weight counts once regardless of the number of
+    /// matches, so one repeated pattern cannot inflate the score.
     public func finding(occurrences: Int) -> Finding {
         Finding(
             ruleID: id,
