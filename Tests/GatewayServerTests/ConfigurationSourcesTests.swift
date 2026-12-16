@@ -182,6 +182,44 @@ final class ConfigurationSourcesTests: XCTestCase {
         }
     }
 
+    // MARK: Secret redaction stage
+
+    func testSecretRedactionIsOnByDefault() throws {
+        XCTAssertTrue(DaemonConfiguration().secrets)
+        XCTAssertTrue(try parse("{}").secrets)
+        XCTAssertFalse(try parse(#"{"stages": {"secrets": false}}"#).secrets)
+        XCTAssertFalse(try parse("{}", environment: ["AIGATEWAY_STAGES_SECRETS": "false"]).secrets)
+    }
+
+    func testTheDefaultPipelineRedactsCredentialsButNotInternalURLs() async {
+        var config = DaemonConfiguration()
+        config.policy.stageBudgetMilliseconds = 10_000
+        let outcome = await config.makePipeline().process(
+            ChatRequest(model: "m", messages: [ChatMessage(
+                role: .user,
+                content: "Use AKIAIOSFODNN7EXAMPLE against https://wiki.internal/page")]),
+            principal: .anonymous)
+        let forwarded = outcome.forward?.scannableText ?? ""
+        XCTAssertFalse(forwarded.contains("AKIAIOSFODNN7EXAMPLE"))
+        XCTAssertTrue(forwarded.contains("[SECRET]"))
+        XCTAssertTrue(forwarded.contains("wiki.internal"), "the DLP stage is off by default")
+    }
+
+    func testDisablingSecretRedactionLeavesCredentialsToTheOperator() async {
+        var config = DaemonConfiguration()
+        config.secrets = false
+        config.dlp = true
+        config.policy.stageBudgetMilliseconds = 10_000
+        let outcome = await config.makePipeline().process(
+            ChatRequest(model: "m", messages: [ChatMessage(
+                role: .user,
+                content: "Use AKIAIOSFODNN7EXAMPLE against https://wiki.internal/page")]),
+            principal: .anonymous)
+        let forwarded = outcome.forward?.scannableText ?? ""
+        XCTAssertTrue(forwarded.contains("AKIAIOSFODNN7EXAMPLE"))
+        XCTAssertFalse(forwarded.contains("wiki.internal"))
+    }
+
     // MARK: Documentation stays in step with the parser
 
     func testEveryVariableIsDocumentedInTheEnvExample() throws {

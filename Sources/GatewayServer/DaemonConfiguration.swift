@@ -21,7 +21,11 @@ public struct DaemonConfiguration: Sendable {
 
     public var gateway: GatewayConfiguration
     public var policy: GatewayPolicy
+    /// Redact credentials before PII masking.
+    public var secrets: Bool
     public var pii: Bool
+    /// Classification and internal URL rules. Credentials are covered by
+    /// `secrets`.
     public var dlp: Bool
     public var malware: Bool
     public var cache: SemanticCachePolicy
@@ -51,6 +55,7 @@ public struct DaemonConfiguration: Sendable {
 
     public init(gateway: GatewayConfiguration = GatewayConfiguration(),
                 policy: GatewayPolicy = .standard,
+                secrets: Bool = true,
                 pii: Bool = true,
                 dlp: Bool = false,
                 malware: Bool = true,
@@ -71,6 +76,7 @@ public struct DaemonConfiguration: Sendable {
                 identitySecret: String? = nil) {
         self.gateway = gateway
         self.policy = policy
+        self.secrets = secrets
         self.pii = pii
         self.dlp = dlp
         self.malware = malware
@@ -213,6 +219,7 @@ public struct DaemonConfiguration: Sendable {
 
         var stages = try root.subsection("stages")
         if let value = try stages.bool("malware") { config.malware = value }
+        if let value = try stages.bool("secrets") { config.secrets = value }
         if let value = try stages.bool("pii") { config.pii = value }
         if let value = try stages.bool("dlp") { config.dlp = value }
         try stages.finish()
@@ -497,11 +504,12 @@ public struct DaemonConfiguration: Sendable {
     public func makePipeline(embedder: Embedder? = nil,
                              quarantineSink: QuarantineSink? = nil) -> GatewayPipeline {
         GatewayPipeline(
+            secrets: secrets ? .secrets : nil,
             // `baseDirectory: nil` keeps the vault, which maps placeholders to
             // original values, in memory. Persisting it is a host program decision.
             pii: pii ? PIIGate(policy: .gatewayDefault, baseDirectory: nil) : nil,
             malware: malware ? StructuralPayloadScanner() : nil,
-            dlp: dlp ? DLPScanner() : nil,
+            dlp: dlp ? DLPScanner(rules: DLPScanner.policyRules) : nil,
             policy: policy,
             cache: cache.enabled ? SemanticCache(policy: cache) : nil,
             embedder: embedder,

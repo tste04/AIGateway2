@@ -177,6 +177,7 @@ note("started", [
         ?? configuration.gateway.upstreamBaseURL.absoluteString,
     "stages": [
         "malware": configuration.malware,
+        "secrets": configuration.secrets,
         "pii": configuration.pii,
         "dlp": configuration.dlp,
     ],
