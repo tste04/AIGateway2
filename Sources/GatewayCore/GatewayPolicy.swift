@@ -5,62 +5,52 @@ import Foundation
 
 // MARK: - Policy
 //
-// Scanner erkennen, die Policy entscheidet. Diese Trennung ist Absicht:
-// Schwellen und Fehlerverhalten sind Betriebsparameter und muessen aenderbar
-// sein, ohne eine Erkennungsregel anzufassen.
+// Scanners detect, the policy decides: thresholds and failure behavior are
+// operating parameters that change without touching a detection rule.
 
-/// Verhalten, wenn eine Stufe ausfaellt oder ihr Zeitbudget reisst.
+/// Behavior when a stage fails or exceeds its time budget.
 public enum FailureMode: String, Sendable, Codable {
-    /// Durchlassen. Verfuegbarkeit vor Schutz — nur bewusst waehlen.
+    /// Let the request through: availability over protection.
     case failOpen
-    /// Blocken. Schutz vor Verfuegbarkeit (Default).
+    /// Block: protection over availability (default).
     case failClosed
 }
 
-/// Betriebsparameter des Gateways.
+/// Operating parameters of the gateway.
 public struct GatewayPolicy: Sendable, Codable, Equatable {
-    /// Ab diesem Risiko wird geblockt.
+    /// Risk at or above this value blocks the request.
     public var blockThreshold: Double
-    /// Verhalten bei Stufen-Ausfall/Timeout.
     public var failureMode: FailureMode
-    /// Zeitbudget je Stufe. Wer laenger braucht, gilt als unzuverlaessig: das
-    /// Ergebnis wird nach `failureMode` behandelt und die Entscheidung als
-    /// `degraded` markiert (Befund `GW-002`).
+    /// Time budget per stage. A slower stage is treated as unreliable: the
+    /// decision is marked `degraded` and follows `failureMode` (a block
+    /// carries finding `GW-002`).
     ///
-    /// Das ist eine Bewertung NACH der Stufe, kein Abbruch. Die Stufen sind
-    /// reine Regex-Laeufe ohne Netz-I/O; ein durchdrehender Backtracking-Lauf
-    /// laesst sich nicht von aussen unterbrechen, und ihn in einer Nebenaufgabe
-    /// verhungern zu lassen wuerde unter Last Threads stapeln. Die harte
-    /// Laufzeitgrenze der Regeln ist `maxInputBytes`, nicht dieses Budget.
+    /// The budget is assessed after the stage and does not abort it: a
+    /// runaway regex cannot be interrupted from outside, and abandoning it on
+    /// a side task would pile up threads under load. The bound on rule run
+    /// time is `maxInputBytes`.
     public var stageBudgetMilliseconds: Double
-    /// Harte Obergrenze der Eingabe. Wird VOR jedem Scan geprueft und fuehrt
-    /// zum sofortigen Abbruch — nicht bloss zu einem Risiko-Aufschlag.
-    /// Ohne diese Grenze laeuft jedes Regelwerk ueber beliebig grosse Eingaben.
+    /// Upper bound on the input size, attachments included. Checked before
+    /// any scan and blocks outright; without it the rule sets would run over
+    /// arbitrarily large input.
     public var maxInputBytes: Int
-    /// Harte Obergrenze der Nachrichtenzahl je Anfrage. `maxInputBytes` deckelt
-    /// die Textmenge, nicht die Stueckzahl — sehr viele Kleinst-Nachrichten
-    /// wuerden sonst je Nachricht volle Scanner-Laeufe ausloesen, ohne die
-    /// Byte-Grenze zu reissen.
+    /// Upper bound on the number of messages per request. Many tiny messages
+    /// would otherwise each trigger full scanner runs without reaching
+    /// `maxInputBytes`.
     public var maxMessages: Int
-    /// Regel-IDs, die nicht zum Risiko beitragen (bleiben im Audit sichtbar).
-    /// Die Escape-Luke fuer Fehlalarme — z. B. Sicherheits-Dokumentation, die
-    /// Angriffsmuster zitiert und sonst dauerhaft blockiert wuerde.
+    /// Rule IDs that do not contribute to the risk but stay visible in the
+    /// audit log. The escape hatch for false positives, such as security
+    /// documentation that quotes attack patterns.
     public var suppressedRules: Set<RuleID>
-    /// Deckelt den Vertrauensrabatt einer vom Client als `system` deklarierten
-    /// Nachricht auf `neutral`.
+    /// Caps the trust of a message the client declares as `system` at
+    /// `neutral`.
     ///
-    /// Hintergrund: `system` → `trusted` gibt den staerksten Rabatt (0.55). Im
-    /// Gateway kommt das Rollen-Label aber VERBATIM aus dem Client-Request;
-    /// nichts belegt, dass eine `system`-Nachricht anwendungserzeugt ist. Ein
-    /// Angreifer, der seine Injection als `system` deklariert, drueckt sie so
-    /// unter die Schwelle. Wer vor dem Gateway keine belegte Identitaet hat (der
-    /// Default-Resolver ist anonym), sollte diesen Deckel setzen — dann zaehlt
-    /// eine Client-`system`-Nachricht wie `user` (neutral).
-    ///
-    /// Default `false`: die dokumentierte Provenienz-Bewertung (DECISIONS) bleibt
-    /// unveraendert, wo `system` aus einer vertrauenswuerdigen, identitaets-
-    /// belegten Anwendung stammt. Es ist eine bewusste Betreiber-Entscheidung,
-    /// keine stille Voreinstellung.
+    /// `system` maps to `trusted`, the strongest discount (0.55), but the role
+    /// label comes verbatim from the client request, so an attacker can label
+    /// an injection `system` to push it below the threshold. Set this when no
+    /// verified caller identity sits in front of the gateway (the default
+    /// resolver is anonymous). Defaults to `false` for deployments where
+    /// `system` comes from a trusted, authenticated application.
     public var capClientSystemTrust: Bool
 
     public init(
@@ -83,20 +73,17 @@ public struct GatewayPolicy: Sendable, Codable, Equatable {
 
     public static let standard = GatewayPolicy()
 
-    /// Wendet die Policy auf ein Scan-Ergebnis an und bestimmt die Disposition.
-    ///
-    /// Unterdrueckte Regeln werden aus der Risiko-Summe herausgerechnet, ihre
-    /// Befunde aber BEHALTEN — Sichtbarkeit im Audit bleibt, die Blockwirkung
-    /// entfaellt. Ein stilles Verschwinden waere die schlechtere Voreinstellung.
+    /// Applies the policy to a scan result and returns the disposition and the
+    /// effective risk. Suppressed rules are subtracted from the risk, but
+    /// their findings are kept and stay visible in the audit log.
     public func disposition(for result: ScanResult) -> (Disposition, Double) {
         var risk = result.riskScore
         if !suppressedRules.isEmpty {
             let suppressedWeight = result.findings
                 .filter { suppressedRules.contains($0.ruleID) }
                 .reduce(0.0) { $0 + $1.weight }
-            // Exakt herausrechnen: erst von der ROH-Summe abziehen, dann die
-            // Provenienz-Gewichtung anwenden — in dieser Reihenfolge, sonst
-            // stimmt der Abzug bei trusted/untrusted Quellen nicht.
+            // Subtract from the raw sum before applying the provenance
+            // multiplier; the other order gets the deduction wrong.
             risk = min(1.0, max(0, result.rawScore - suppressedWeight) * result.trustMultiplier)
         }
         if risk >= blockThreshold { return (.block, risk) }

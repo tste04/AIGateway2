@@ -3,16 +3,16 @@
 
 import Foundation
 
-// MARK: - Token-Verbrauch
+// MARK: - Token usage
 //
-// Liegt im Kern, nicht im Transport: die Zahlen entstehen im Provider-Adapter
-// und wandern bis in die FinOps-Box. Beide Enden sollen denselben Typ kennen,
-// ohne dass der Kern vom Transport abhaengt.
+// Defined in the core so that the provider adapters that produce the numbers
+// and the cost accounting that consumes them share one type, without the core
+// depending on the transport.
 
-/// Gemeldeter Token-Verbrauch einer Anfrage.
+/// Token usage reported for one request.
 ///
-/// Beide Werte sind das, was der Provider GEMELDET hat. Es wird nie geschaetzt —
-/// eine erfundene Zahl in einer Kostenrechnung ist schlimmer als eine fehlende.
+/// Both values are what the provider reported. Usage is never estimated: an
+/// invented number in a cost report is worse than a missing one.
 public struct TokenUsage: Sendable, Codable, Equatable {
     public var promptTokens: Int
     public var completionTokens: Int
@@ -24,15 +24,12 @@ public struct TokenUsage: Sendable, Codable, Equatable {
 
     public var totalTokens: Int { promptTokens + completionTokens }
 
-    /// Liest eine `usage`-Meldung im verbreiteten prompt/completion-Format
-    /// (snake_case wie camelCase).
+    /// Reads a `usage` object in the common prompt/completion format
+    /// (snake_case or camelCase). Returns `nil` if neither field is present.
     ///
-    /// Liegt hier, weil drei Raender dieselbe Lesung brauchen (OpenAI-Antwort,
-    /// OpenAI-Strom, Stufen-Naht) — eine vierte Abschrift waere die naechste
-    /// Drift-Quelle. `nil`, wenn KEINES der Felder da ist: eine leere Meldung
-    /// ist keine Meldung, und geschaetzt wird nie. Dialekte mit eigenen
-    /// Feldnamen (Anthropic: `input_tokens`/`output_tokens`) lesen weiterhin
-    /// selbst.
+    /// Shared by the OpenAI response, the OpenAI stream and the stage
+    /// interface. Dialects with their own field names (Anthropic:
+    /// `input_tokens`/`output_tokens`) parse them themselves.
     public init?(json: [String: Any]) {
         let prompt = json["prompt_tokens"] as? Int ?? json["promptTokens"] as? Int
         let completion = json["completion_tokens"] as? Int ?? json["completionTokens"] as? Int
@@ -40,13 +37,12 @@ public struct TokenUsage: Sendable, Codable, Equatable {
         self.init(promptTokens: prompt ?? 0, completionTokens: completion ?? 0)
     }
 
-    /// Vereinigt zwei Teilmeldungen.
+    /// Combines two partial reports.
     ///
-    /// Noetig, weil manche Dialekte Eingabe- und Ausgabe-Verbrauch in
-    /// VERSCHIEDENEN Stromereignissen melden (Anthropic: `message_start` traegt
-    /// die Eingabe, `message_delta` die Ausgabe). Feldweise das Maximum, weil
-    /// die Zaehler monoton wachsen: die Reihenfolge der Ereignisse wird damit
-    /// egal, und eine spaetere Teilmeldung loescht keine fruehere Zahl.
+    /// Some dialects report input and output usage in different stream events
+    /// (Anthropic: `message_start` and `message_delta`). The counters only
+    /// grow, so the field-wise maximum is independent of event order and no
+    /// partial report erases another's number.
     public func merging(_ other: TokenUsage) -> TokenUsage {
         TokenUsage(promptTokens: max(promptTokens, other.promptTokens),
                    completionTokens: max(completionTokens, other.completionTokens))

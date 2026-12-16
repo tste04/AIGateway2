@@ -3,15 +3,13 @@
 
 import Foundation
 
-// MARK: - Stabile Regel-Identitaet
+// MARK: - Stable rule identity
 //
-// Jeder Befund traegt eine ID, die sich NIE aendert. Prosa-Texte sind
-// Anzeige-Material und duerfen umformuliert werden; Suppressions, SIEM-Regeln
-// und Dashboards binden ausschliesslich an die ID.
+// A rule ID never changes. Message texts are for display and may be reworded;
+// suppressions, SIEM rules and dashboards bind to the ID only.
 
-/// Stabiler Bezeichner einer Erkennungsregel, z. B. `INJ-001`.
-///
-/// Wird als blanker String serialisiert (`"INJ-001"`), nicht als Objekt.
+/// Stable identifier of a detection rule, for example `INJ-001`.
+/// Serialized as a bare string (`"INJ-001"`), not as an object.
 public struct RuleID: Hashable, Sendable, Codable, CustomStringConvertible, ExpressibleByStringLiteral {
     public let rawValue: String
 
@@ -31,25 +29,25 @@ public struct RuleID: Hashable, Sendable, Codable, CustomStringConvertible, Expr
     public var description: String { rawValue }
 }
 
-/// Fachliche Einordnung eines Befunds. Entspricht den Boxen der Input Firewall.
+/// Category of a finding.
 public enum FindingCategory: String, Sendable, Codable, CaseIterable {
-    /// Prompt-Injection / Instruction-Override.
+    /// Prompt injection or instruction override.
     case injection
-    /// Erkannte Zugangsdaten-Formate (Schluessel, Token).
+    /// Recognized credential formats (keys, tokens).
     case secret
-    /// Personenbezogene Daten.
+    /// Personal data.
     case pii
-    /// Verstoss gegen eine Data-Loss-Prevention-Richtlinie.
+    /// Violation of a data loss prevention policy.
     case dlp
-    /// Schadcode-Verdacht in Anhaengen/Payloads.
+    /// Suspected malicious code in attachments.
     case malware
-    /// Struktur-Anomalie (Groesse, Entropie, Wiederholung).
+    /// Structural anomaly (size, entropy, repetition).
     case anomaly
-    /// Der Inhalt wurde bereinigt (unsichtbare/Steuerzeichen entfernt).
+    /// The content was sanitized (invisible or control characters removed).
     case sanitization
 }
 
-/// Schweregrad eines Befunds — unabhaengig vom numerischen Risikobeitrag.
+/// Severity of a finding, independent of its numeric risk contribution.
 public enum Severity: String, Sendable, Codable, CaseIterable, Comparable {
     case info
     case low

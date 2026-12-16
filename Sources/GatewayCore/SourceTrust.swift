@@ -3,26 +3,25 @@
 
 import Foundation
 
-// MARK: - Provenienz
+// MARK: - Provenance
 //
-// Dieselbe Zeichenfolge ist in einer eigenen Notiz harmlos und in einer fremden
-// E-Mail ein Angriff. Die Herkunft ist daher ein Multiplikator auf das Risiko.
+// The same text is harmless in the user's own note and an attack in a
+// third-party email, so the origin is a multiplier on the risk.
 //
-// WICHTIG (Sicherheits-Default): Eine UNBEKANNTE Quelle gilt als `untrusted`,
-// nicht als `neutral`. Andernfalls waere jeder nicht katalogisierte Quelltyp
-// — `sharepoint`, `confluence`, `jira`, `rag_chunk` — automatisch der mildeste
-// Pfad, und genau dort kommt Fremdinhalt herein. Fail-closed by default.
+// An unknown source counts as `untrusted`, not `neutral`. Otherwise every
+// uncataloged source type would be weighted more leniently, and that is where
+// third-party content enters.
 
-/// Vertrauensstufe der Inhaltsquelle.
+/// Trust level of a content source.
 public enum SourceTrust: String, Sendable, Codable, CaseIterable {
-    /// Vom Nutzer selbst erzeugt (Notiz, Diktat).
+    /// Created by the user (note, dictation).
     case trusted
-    /// Herkunft bekannt, aber weder eigen noch offensichtlich fremd.
+    /// Origin known, neither the user's own nor clearly external.
     case neutral
-    /// Fremdbestimmt (Web, Mail, Tool-Output, Retrieval).
+    /// Externally controlled (web, mail, tool output, retrieval).
     case untrusted
 
-    /// Multiplikator auf den aufsummierten Risiko-Score.
+    /// Multiplier applied to the summed risk score.
     public var riskMultiplier: Double {
         switch self {
         case .trusted: return 0.55
@@ -32,14 +31,13 @@ public enum SourceTrust: String, Sendable, Codable, CaseIterable {
     }
 }
 
-/// Bildet einen Quelltyp-String auf eine Vertrauensstufe ab.
-///
-/// Die Listen sind bewusst offen konfigurierbar — jede Organisation hat eigene
-/// Konnektoren. Was in keiner Liste steht, faellt auf `unknownTrust`.
+/// Maps a source type string to a trust level. The lists are configurable
+/// because every organization has its own connectors; a type in neither list
+/// resolves to `unknownTrust`.
 public struct SourceTrustResolver: Sendable {
     public let trustedTypes: Set<String>
     public let untrustedTypes: Set<String>
-    /// Default `.untrusted` — siehe Kopfkommentar.
+    /// Defaults to `.untrusted`, see the file header.
     public let unknownTrust: SourceTrust
 
     public static let defaultTrusted: Set<String> = [
@@ -49,8 +47,7 @@ public struct SourceTrustResolver: Sendable {
     public static let defaultUntrusted: Set<String> = [
         "web", "email", "tool", "tool_output", "external", "import",
         "rss", "webhook", "attachment", "clipboard",
-        // Retrieval-Quellen aus dem Context Orchestrator: fremder Inhalt,
-        // der als Kontext in den Prompt wandert.
+        // Retrieval sources: third-party content that enters the prompt.
         "rag", "rag_chunk", "retrieval", "confluence", "sharepoint",
         "jira", "gitlab", "github", "wiki", "crawl",
     ]

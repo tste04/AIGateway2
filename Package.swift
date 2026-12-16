@@ -13,15 +13,14 @@ let package = Package(
         .executable(name: "aigatewayd", targets: ["aigatewayd"]),
     ],
     targets: [
-        // Reine Typen und Vertraege. Keine Abhaengigkeiten, auch keine internen.
+        // Types and protocols only, no dependencies.
         .target(name: "GatewayCore"),
-        // Firewall-Stufen: Injection, PII, DLP, Malware.
+        // Firewall stages: injection, PII, DLP, malware.
         .target(name: "InputFirewall", dependencies: ["GatewayCore"]),
-        // Transport, Provider-Adapter, Pipeline-Verdrahtung.
+        // Transport, provider adapters, pipeline wiring.
         .target(name: "GatewayServer", dependencies: ["GatewayCore", "InputFirewall"]),
-        // Der Daemon. Bewusst duenn: Konfiguration lesen, Stufen stecken,
-        // Signale abfangen. Jede Zeile Sicherheitslogik hier waere eine, die
-        // die Bibliothek nicht hat und die niemand testet.
+        // The daemon, thin on purpose: security logic belongs in the
+        // libraries, where it is tested.
         .executableTarget(name: "aigatewayd", dependencies: ["GatewayServer", "GatewayCore"]),
 
         .testTarget(name: "GatewayCoreTests", dependencies: ["GatewayCore"]),

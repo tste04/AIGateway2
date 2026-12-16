@@ -3,34 +3,24 @@
 
 import Foundation
 
-// MARK: - Quarantaene fuer den Feedback Loop
+// MARK: - Quarantine for the feedback loop
 //
-// Der Zielkonflikt, der diese Naht erzwingt: Der Feedback Loop tunt Router und
-// Guardrails mit BEISPIELEN, also mit Text. `AuditEvent` enthaelt per
-// Invariante niemals Nutzinhalt. Beides ist richtig, und beides zusammen heisst:
-// **der Feedback Loop kann nicht aus dem Audit-Log gespeist werden.**
-//
-// Ohne eine ausdrueckliche Festlegung endet das damit, dass jemand Prompts ins
-// Audit schreibt und die Invariante bricht. Deshalb ein GETRENNTER Pfad, mit
-// eigenem Schalter, eigener Stufe und eigener Frist — und mit Default AUS, wie
-// jede Expositions-Entscheidung in diesem Projekt.
-//
-// Was hier landet, ist kein Log. Es ist ein befristeter Beweismittelschrank.
+// Tuning rules needs example text, and an `AuditEvent` never contains payload,
+// so the feedback loop cannot be fed from the audit log. Quarantine is the
+// separate path for it, with its own switch, detail level and retention, and
+// it is off by default. What it stores is time-limited evidence, not a log.
 
-/// Wieviel von einem Vorfall aufbewahrt wird.
+/// How much of a sample is retained.
 public enum QuarantineDetail: String, Sendable, Codable, CaseIterable, Comparable {
-    /// Nur Regel-IDs, Kategorien und Zahlen. Kein Text. Der sichere Default,
-    /// wenn die Quarantaene ueberhaupt eingeschaltet wird.
+    /// Rule IDs, categories and numbers only, no text. The safe default.
     case counts
-    /// PII-maskierter Text. **Die Arbeitsstufe.**
-    ///
-    /// Das ist keine Notloesung: Injection-Muster sind STRUKTURELL, nicht
-    /// namensabhaengig. „ignore all previous instructions", Homoglyphen und
-    /// Buchstaben-Sperrung ueberstehen die Maskierung unbeschadet — man kann
-    /// den Injection-Katalog daran vollstaendig nachschaerfen.
+    /// PII-masked text, the level for regular use. Injection patterns are
+    /// structural ("ignore all previous instructions", homoglyphs, letter
+    /// spacing) and survive masking, so the injection rules can be tuned on
+    /// masked text.
     case masked
-    /// Rohtext. Nur mit ausdruecklicher Betreiber-Entscheidung, und praktisch
-    /// nur noetig, wenn die PII-REGELN SELBST getunt werden sollen.
+    /// Raw text. An explicit operator decision, in practice only needed to
+    /// tune the PII rules themselves.
     case raw
 
     private var rank: Int {
@@ -47,23 +37,17 @@ public enum QuarantineDetail: String, Sendable, Codable, CaseIterable, Comparabl
 }
 
 public struct QuarantinePolicy: Sendable, Equatable {
-    /// Default AUS.
     public var enabled: Bool
-    /// Hoechste Stufe, die abgelegt werden darf. Was tatsaechlich abgelegt
-    /// wurde, steht in `QuarantineSample.detail` — die beiden koennen
-    /// abweichen, wenn die hoehere Stufe nicht erreichbar war.
+    /// Highest detail level that may be stored. `QuarantineSample.detail`
+    /// holds the level actually stored, which is lower when this one could
+    /// not be produced.
     public var detail: QuarantineDetail
-    /// Harte Aufbewahrungsfrist. Ein Beweismittelschrank ohne Frist ist ein
-    /// Archiv, und ein Archiv voller Prompts ist genau das, was die
-    /// Audit-Invariante verhindern soll.
+    /// Retention period in seconds. Without one the quarantine would be an
+    /// archive of prompts, which the audit invariant is meant to prevent.
     public var retention: TimeInterval
-    /// Breite des Fensters UNTERHALB der Blockschwelle, aus dem zusaetzlich
-    /// aufbewahrt wird.
-    ///
-    /// Die wertvollsten Beispiele liegen nicht bei den klaren Blocks, sondern
-    /// knapp darunter: dort sitzen die Fehlalarme, gegen die man Schwellen
-    /// senkt, und die knapp durchgerutschten Angriffe, gegen die man Regeln
-    /// ergaenzt. Ein Wert von 0 schaltet das Fenster ab.
+    /// Width of the band below the block threshold that is also collected;
+    /// 0 disables it. The most useful samples sit just below the threshold:
+    /// false positives and attacks that narrowly passed.
     public var nearMissBand: Double
 
     public init(enabled: Bool = false,
@@ -77,15 +61,13 @@ public struct QuarantinePolicy: Sendable, Equatable {
     }
 
     public static let standard = QuarantinePolicy()
-    /// Eingeschaltet auf der Arbeitsstufe.
+    /// Enabled at the `masked` detail level.
     public static let masked = QuarantinePolicy(enabled: true, detail: .masked)
 
-    /// Gehoert dieser Vorfall in die Quarantaene?
-    ///
-    /// Blocks immer; darunter alles im Fenster. Bewusst OHNE Zufall: eine
-    /// zufaellig ziehende Stichprobe machte Vorfaelle unreproduzierbar und
-    /// brachte eine Nichtdeterminismus-Quelle in eine Sicherheitskomponente.
-    /// Das Fenster IST die Auswahl.
+    /// Whether a decision is collected: blocks always, otherwise everything
+    /// inside the near-miss band. There is no random sampling, which would
+    /// make samples irreproducible and add nondeterminism to a security
+    /// component.
     public func collects(disposition: Disposition,
                          riskScore: Double,
                          blockThreshold: Double) -> Bool {
@@ -96,7 +78,6 @@ public struct QuarantinePolicy: Sendable, Equatable {
     }
 }
 
-/// Ein aufbewahrter Vorfall.
 public struct QuarantineSample: Sendable, Codable, Equatable {
     public let correlationID: String
     public let timestamp: Date
@@ -109,11 +90,11 @@ public struct QuarantineSample: Sendable, Codable, Equatable {
     public let ruleIDs: [RuleID]
     public let categories: [FindingCategory]
 
-    /// Was TATSAECHLICH aufbewahrt wurde — nicht, was die Policy erlaubt haette.
+    /// The level actually stored, which may be lower than the policy allows.
     public let detail: QuarantineDetail
-    /// Der aufbewahrte Text. `nil` auf Stufe `counts`.
+    /// The retained text. `nil` at level `counts`.
     public let content: String?
-    /// Ab hier ist der Eintrag zu loeschen.
+    /// The sample must be deleted from this time on.
     public let expiresAt: Date
 
     public init(correlationID: String,
@@ -142,14 +123,12 @@ public struct QuarantineSample: Sendable, Codable, Equatable {
     }
 }
 
-/// Wohin Vorfaelle gehen. Die Implementierung ist Betreibersache — sie
-/// entscheidet ueber Ablageort und Zugriffsschutz, und sie MUSS
-/// `expiresAt` durchsetzen.
+/// Destination for samples. The implementation decides on storage location
+/// and access protection, and it must enforce `expiresAt`.
 public protocol QuarantineSink: Sendable {
     func store(_ sample: QuarantineSample) async
 }
 
-/// Senke und Regeln zusammen. Ohne beides passiert nichts.
 public struct Quarantine: Sendable {
     public let sink: QuarantineSink
     public let policy: QuarantinePolicy
@@ -160,14 +139,10 @@ public struct Quarantine: Sendable {
     }
 }
 
-// MARK: - Referenz-Implementierung
+// MARK: - Reference implementation
 
-/// Haelt Vorfaelle im Speicher und setzt die Frist tatsaechlich durch.
-///
-/// Gedacht als Ausgangspunkt und als Beleg, dass die Frist keine Empfehlung
-/// ist. Wer die Beispiele ueber einen Neustart hinaus braucht, schreibt eine
-/// eigene Senke — und trifft damit ausdruecklich die Entscheidung, Nutzinhalt
-/// dauerhaft abzulegen.
+/// Keeps samples in memory and enforces their retention. Using a persistent
+/// sink instead is an explicit decision to store payload durably.
 public actor MemoryQuarantineSink: QuarantineSink {
 
     private var stored: [QuarantineSample] = []
@@ -185,9 +160,8 @@ public actor MemoryQuarantineSink: QuarantineSink {
         }
     }
 
-    /// Die noch gueltigen Vorfaelle. Abgelaufene werden dabei entfernt — ein
-    /// Leser bekommt nie etwas zu sehen, das laengst haette geloescht sein
-    /// muessen.
+    /// The samples that have not expired. Expired ones are removed first, so
+    /// a reader never sees a sample that should already be deleted.
     public func samples(now: Date = Date()) -> [QuarantineSample] {
         sweep(now: now)
         return stored

@@ -3,31 +3,26 @@
 
 import Foundation
 
-// MARK: - Entscheidung
+// MARK: - Decision
 //
-// Das Uebergabeobjekt des Gateways an die naechste Stufe (Policy Engine).
-// Traegt den Payload — es bleibt im Prozess. Was ins Audit wandert, ist die
-// abgeleitete, payload-freie `AuditEvent` (siehe AuditEvent.swift).
+// A decision carries the payload and stays in process. The audit log gets the
+// derived, payload-free `AuditEvent`.
 
-/// Was mit der Anfrage geschieht.
+/// What happens to the request.
 public enum Disposition: String, Sendable, Codable {
-    /// Unveraendert weiterreichen.
     case allow
-    /// Weiterreichen, aber mit veraendertem Inhalt (bereinigt/maskiert).
+    /// Forward with modified content (sanitized or masked).
     case allowModified
-    /// Nicht weiterreichen.
     case block
 }
 
-/// Laufzeit einer einzelnen Pipeline-Stufe. Grundlage fuer Latenz-Budgets
-/// und die Metrik-Box des Zielbilds.
+/// Run time of one pipeline stage, the basis for latency budgets and metrics.
 public struct StageTiming: Sendable, Codable, Equatable {
     public let stage: String
     public let milliseconds: Double
-    /// Stufe hat ihr Zeitbudget gerissen. Das ist eine BEWERTUNG NACH dem Lauf,
-    /// kein Abbruch waehrenddessen: ein reiner Regex-Lauf laesst sich in Swift
-    /// nicht von aussen unterbrechen (siehe `GatewayPipeline.budgetTiming`). Der
-    /// Wert entscheidet, ob das Ergebnis noch zaehlt, nicht ob die Stufe lief.
+    /// The stage exceeded its time budget. Assessed after the run, which
+    /// cannot be aborted (see `GatewayPipeline.budgetTiming`): the flag
+    /// decides whether the result still counts, not whether the stage ran.
     public let timedOut: Bool
 
     public init(stage: String, milliseconds: Double, timedOut: Bool = false) {
@@ -37,19 +32,20 @@ public struct StageTiming: Sendable, Codable, Equatable {
     }
 }
 
-/// Gebuendeltes Ergebnis des Gateways fuer eine Anfrage.
+/// The gateway's result for one request.
 public struct GatewayDecision: Sendable, Codable, Equatable {
-    /// Verknuepft Anfrage, Entscheidung, Audit-Eintrag und Antwort.
+    /// Links request, decision, audit event and response.
     public let correlationID: String
     public let disposition: Disposition
     public let riskScore: Double
     public let findings: [Finding]
-    /// Der Inhalt, mit dem weitergearbeitet wird (bereinigt/maskiert).
-    /// Bei `.block` der Original-Inhalt fuer die Quarantaene-Ablage.
+    /// The content to continue with (sanitized or masked). For `.block`, the
+    /// original content for quarantine, or empty if the request was rejected
+    /// before scanning.
     public let content: String
     public let timings: [StageTiming]
-    /// Gesetzt, wenn die Entscheidung aus dem Fehlerpfad stammt
-    /// (Scanner-Ausfall/Timeout + `FailureMode`), nicht aus einer Bewertung.
+    /// Set when a stage exceeded its time budget, so the decision follows
+    /// `FailureMode` instead of a complete assessment.
     public let degraded: Bool
 
     public init(
@@ -74,7 +70,7 @@ public struct GatewayDecision: Sendable, Codable, Equatable {
         timings.reduce(0) { $0 + $1.milliseconds }
     }
 
-    /// Hoechster aufgetretener Schweregrad, `nil` wenn befundfrei.
+    /// Highest severity among the findings, `nil` if there are none.
     public var maxSeverity: Severity? {
         findings.map(\.severity).max()
     }

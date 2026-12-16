@@ -3,31 +3,25 @@
 
 import Foundation
 
-// MARK: - Audit-Eintrag
+// MARK: - Audit event
 //
-// Speist die Audit-Box des Zielbilds. Zentrale Entwurfsregel:
-//
-//   EIN AUDIT-EINTRAG ENTHAELT NIEMALS NUTZINHALT.
-//
-// Ein Audit-Log ist langlebig, breit lesbar und wird exportiert. Wuerde es den
-// Prompt oder Treffer-Auszuege mitschreiben, waere ausgerechnet die Komponente,
-// die PII und Secrets fernhalten soll, deren dauerhafter Speicher. Protokolliert
-// werden Regel-IDs, Kategorien, Groessen und Zeiten — genug fuer Forensik,
-// Dashboards und SIEM-Korrelation, zu wenig fuer ein Datenleck.
+// An audit event never contains payload. Audit logs are long-lived, widely
+// readable and exported, so prompt text or match excerpts would make them a
+// permanent store for the PII and secrets the gateway keeps out. Rule IDs,
+// categories, sizes and timings are enough for forensics and SIEM correlation.
 
-/// Payload-freier, serialisierbarer Audit-Eintrag einer Gateway-Entscheidung.
+/// Payload-free audit record of a gateway decision.
 public struct AuditEvent: Sendable, Codable, Equatable {
     public let eventID: String
     public let timestamp: Date
     public let correlationID: String
 
-    // Wer
+    // Who
     public let subject: String
     public let tenant: String?
 
-    // Was
-    /// Das angefragte Modell. Kein Nutzinhalt, sondern ein Policy-Fakt — auch
-    /// bei `.block` ist interessant, worauf die Anfrage gezielt hat.
+    // What
+    /// The requested model: a policy fact, not payload.
     public let model: String?
     public let disposition: Disposition
     public let riskScore: Double
@@ -35,7 +29,7 @@ public struct AuditEvent: Sendable, Codable, Equatable {
     public let categories: [FindingCategory]
     public let maxSeverity: Severity?
 
-    // Wieviel / wie lange
+    // Size and duration
     public let contentBytes: Int
     public let totalMilliseconds: Double
     public let degraded: Bool
@@ -72,12 +66,9 @@ public struct AuditEvent: Sendable, Codable, Equatable {
         self.degraded = degraded
     }
 
-    /// Leitet den Eintrag aus einer Entscheidung ab und laesst den Payload
-    /// dabei bewusst fallen. Das ist der EINZIGE vorgesehene Weg, aus einer
-    /// `GatewayDecision` einen Audit-Eintrag zu machen.
-    ///
-    /// `eventID` und `timestamp` sind injizierbar, damit Tests deterministisch
-    /// bleiben und der Aufrufer seine eigene ID-Quelle behalten kann.
+    /// Derives the event from a decision and drops the payload. This is the
+    /// only intended way to turn a `GatewayDecision` into an audit event.
+    /// `eventID` and `timestamp` are injectable for deterministic tests.
     public init(
         decision: GatewayDecision,
         principal: Principal,
@@ -94,7 +85,7 @@ public struct AuditEvent: Sendable, Codable, Equatable {
         self.disposition = decision.disposition
         self.riskScore = decision.riskScore
         self.ruleIDs = decision.findings.map(\.ruleID)
-        // Reihenfolge stabil halten (Set waere ungeordnet -> unstetige Logs).
+        // Deduplicate in first-seen order so the log output is stable.
         var seen = Set<FindingCategory>()
         self.categories = decision.findings.map(\.category).filter { seen.insert($0).inserted }
         self.maxSeverity = decision.maxSeverity

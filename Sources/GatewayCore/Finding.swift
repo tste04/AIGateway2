@@ -3,24 +3,22 @@
 
 import Foundation
 
-// MARK: - Befund
+// MARK: - Finding
 //
-// Ein einzelner Treffer eines Scanners. Bewusst OHNE Auszug aus dem Inhalt:
-// ein Befund wandert bis ins Audit, und Rohtext im Audit-Log ist genau der
-// Leak-Kanal, den die Firewall verhindern soll. Wer den Kontext braucht,
-// nimmt die Position (`occurrences`) und den Original-Payload im Prozess.
+// A finding carries no excerpt of the content: findings feed the audit log,
+// and raw text there is the leak the firewall exists to prevent.
 
-/// Ein Treffer einer Erkennungsregel.
+/// A single hit of a detection rule.
 public struct Finding: Sendable, Codable, Equatable {
-    /// Stabile Regel-ID — der Ankerpunkt fuer Suppressions und SIEM.
+    /// Stable rule ID that suppressions and SIEM rules bind to.
     public let ruleID: RuleID
     public let category: FindingCategory
     public let severity: Severity
-    /// Beitrag zum Risiko-Score (0...1, wird additiv verrechnet).
+    /// Contribution to the risk score (0...1, additive).
     public let weight: Double
-    /// Anzeigetext. Darf sich aendern — niemals maschinell auswerten.
+    /// Display text. May be reworded; never parse it.
     public let message: String
-    /// Wie oft die Regel im Inhalt getroffen hat.
+    /// Number of matches in the content.
     public let occurrences: Int
 
     public init(
@@ -40,24 +38,23 @@ public struct Finding: Sendable, Codable, Equatable {
     }
 }
 
-/// Ergebnis eines Scanner-Laufs.
+/// Result of one scanner run.
 ///
-/// Ein Scanner ERKENNT und BEREINIGT — er entscheidet nicht. Ob daraus ein
-/// Block wird, bestimmt allein die `GatewayPolicy`. Diese Trennung erlaubt,
-/// Schwellen zu aendern, ohne Scanner anzufassen.
+/// A scanner detects and sanitizes. Whether a result blocks is decided by
+/// `GatewayPolicy` alone, so thresholds can change without touching a scanner.
 public struct ScanResult: Sendable, Codable, Equatable {
     public let findings: [Finding]
-    /// Der (ggf. bereinigte/maskierte) Inhalt, mit dem weitergearbeitet wird.
+    /// The content to continue with, possibly sanitized or masked.
     public let content: String
-    /// Summe der Regel-Gewichte VOR Provenienz-Gewichtung.
-    /// Wird mitgefuehrt, damit die Policy Regeln exakt herausrechnen kann.
+    /// Sum of the rule weights before provenance weighting, kept so the
+    /// policy can subtract suppressed rules exactly.
     public let rawScore: Double
-    /// Angewandter Provenienz-Multiplikator (`SourceTrust.riskMultiplier`).
+    /// The applied provenance multiplier (`SourceTrust.riskMultiplier`).
     public let trustMultiplier: Double
-    /// Wurde `content` gegenueber der Eingabe veraendert?
+    /// Whether `content` differs from the input.
     public let wasModified: Bool
 
-    /// Normalisiertes Risiko 0...1 — das Ergebnis, auf das Schwellen wirken.
+    /// Normalized risk in 0...1, the value thresholds apply to.
     public var riskScore: Double { min(1.0, rawScore * trustMultiplier) }
 
     public init(
@@ -74,45 +71,36 @@ public struct ScanResult: Sendable, Codable, Equatable {
         self.wasModified = wasModified
     }
 
-    /// Unauffaelliger Durchlauf.
+    /// A result with no findings and unchanged content.
     public static func clean(_ content: String) -> ScanResult {
         ScanResult(findings: [], content: content, rawScore: 0, trustMultiplier: 1, wasModified: false)
     }
 }
 
-/// Naht fuer alle textbasierten Firewall-Stufen (Injection, PII, DLP).
-///
-/// Malware arbeitet auf Bytes und hat eine eigene Naht (`PayloadScanner`) —
-/// ein `String` waere dort das falsche Modell.
+/// Interface for the text-based firewall stages (injection, PII, DLP).
+/// Malware scanning works on bytes and uses `PayloadScanner`.
 public protocol ContentScanner: Sendable {
-    /// Stabiler Name der Stufe, erscheint in `StageTiming`.
+    /// Stable stage name, reported in `StageTiming`.
     var stageName: String { get }
 
-    /// `async`, weil spaetere Stufen es sein muessen (Vault-Actor, ClamAV-Socket).
-    /// Rein synchrone Scanner erfuellen die Anforderung unveraendert — Swift laesst
-    /// eine sync-Funktion eine async-Anforderung bezeugen.
+    /// `async` so that stages which must await (vault actor, scanner socket)
+    /// can conform. A synchronous scanner satisfies the requirement as is.
     func scan(_ content: String, trust: SourceTrust) async -> ScanResult
 }
 
-/// Naht fuer Stufen, die auf BYTES arbeiten — heute Malware.
+/// Interface for stages that work on bytes (malware scanning).
 ///
-/// Getrennt von `ContentScanner`, weil ein `String` das falsche Modell waere:
-/// ein Anhang ist nicht notwendig Text, und ihn dafuer zu dekodieren hiesse,
-/// ihn zu parsen, bevor er geprueft wurde. Genau das soll die Stufe
-/// verhindern — sie steht im Ablauf VOR allem anderen.
-///
-/// Das Ergebnis ist bewusst wieder `ScanResult`, damit `GatewayPolicy` nur
-/// EINEN Entscheidungsweg kennt. `content` bleibt dabei leer und `wasModified`
-/// falsch: ein Byte-Scanner erkennt und bereinigt nicht — er kann einen Anhang
-/// nur ganz durchlassen oder die Anfrage kippen.
+/// Decoding an attachment to a `String` would mean parsing it before it is
+/// checked, so this stage runs before anything parses content. It returns a
+/// `ScanResult` so that `GatewayPolicy` has a single decision path. `content`
+/// stays empty and `wasModified` false: a byte scanner can only pass an
+/// attachment or fail the request.
 public protocol PayloadScanner: Sendable {
     var stageName: String { get }
 
     /// - Parameters:
-    ///   - name: Dateiname, falls bekannt. Nur ein Hinweis — er ist
-    ///     Angreifer-kontrolliert und darf nie allein entscheiden.
-    ///   - mediaType: der BEHAUPTETE Typ. Ebenfalls Angreifer-kontrolliert;
-    ///     sein Wert liegt darin, ihn gegen den tatsaechlichen Inhalt zu
-    ///     pruefen.
+    ///   - name: File name, if known. Attacker-controlled, so only a hint.
+    ///   - mediaType: The claimed type, also attacker-controlled. Useful only
+    ///     for checking against the actual content.
     func scan(_ bytes: Data, name: String?, mediaType: String?) async -> ScanResult
 }

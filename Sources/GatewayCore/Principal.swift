@@ -3,19 +3,19 @@
 
 import Foundation
 
-// MARK: - Aufrufer-Identitaet
+// MARK: - Caller identity
 //
-// Kommt aus der Identity/SSO-Stufe und wird durch die gesamte Pipeline
-// gereicht. Traegt drei Aufgaben: Audit-Zuordnung, Policy-Eingang und —
-// sicherheitskritisch — die Partitionierung des Semantic Cache.
+// Produced by identity resolution and passed through the whole pipeline. Used
+// for audit attribution, as policy input and, security-critical, to partition
+// the semantic cache.
 
-/// Authentifizierter Aufrufer.
+/// The identity of a caller.
 public struct Principal: Sendable, Codable, Equatable {
-    /// Subject aus dem Identity-Token (z. B. OIDC `sub`).
+    /// Subject from the identity token (for example OIDC `sub`).
     public let subject: String
-    /// Mandant. `nil` = Einzelmandant-Betrieb.
+    /// `nil` means single-tenant operation.
     public let tenant: String?
-    /// Autorisierungs-Scopes, die den Datenzugriff begrenzen.
+    /// Authorization scopes that limit data access.
     public let scopes: Set<String>
 
     public init(subject: String, tenant: String? = nil, scopes: Set<String> = []) {
@@ -24,25 +24,18 @@ public struct Principal: Sendable, Codable, Equatable {
         self.scopes = scopes
     }
 
-    /// Partitionsschluessel fuer den Semantic Cache.
+    /// Partition key for the semantic cache.
     ///
-    /// ACHTUNG — hier entscheidet sich, ob der Cache ein Kostenhebel oder ein
-    /// Datenleck ist. Ein Cache, der nur ueber den Prompt schluesselt, spielt
-    /// die Antwort eines berechtigten Nutzers an einen unberechtigten aus.
-    ///
-    /// Geschluesselt wird ueber Mandant + SCOPES, bewusst NICHT ueber `subject`:
-    /// zwei Nutzer mit identischer Berechtigung duerfen dieselben Daten sehen,
-    /// also duerfen sie sich Treffer teilen. Das haelt die Trefferquote hoch,
-    /// ohne die Zugriffsgrenze zu verletzen. Pro-Nutzer-Schluesselung waere
-    /// sicher, aber wirtschaftlich wertlos.
-    ///
-    /// Der Wert ist ein kanonischer Klartext-Schluessel, kein Hash — Hashing
-    /// (falls Opazitaet gewuenscht) gehoert in die Speicherschicht, nicht hierhin.
+    /// A cache keyed by prompt alone would serve one caller's response to a
+    /// caller who is not entitled to it. The key is tenant plus scopes, not
+    /// `subject`: callers with identical permissions may see the same data
+    /// and can share hits. The value is a canonical plaintext key; hashing
+    /// for opacity belongs in the storage layer.
     public var cachePartition: String {
         let scopePart = scopes.sorted().joined(separator: ",")
         return "\(tenant ?? "-")|\(scopePart)"
     }
 
-    /// Technischer Aufrufer ohne Identity-Kontext (lokale Werkzeuge, Tests).
+    /// A caller without identity context (local tools, tests).
     public static let anonymous = Principal(subject: "anonymous")
 }
