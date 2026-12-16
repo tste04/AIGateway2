@@ -393,8 +393,8 @@ public struct DaemonConfiguration: Sendable {
         }
     }
 
-    /// A section of the configuration. Each read consults the environment
-    /// first and the file second, and records the key. `finish()` reports
+    /// A section of the configuration. Each read prefers the environment over
+    /// the file and records the key. `finish()` reports
     /// every file key that was not read as unknown, so no separate list of
     /// allowed keys exists.
     private struct Section {
@@ -481,6 +481,16 @@ public struct DaemonConfiguration: Sendable {
                                           text: (String) -> Value?,
                                           json: (JSONValue) -> Value?) throws -> Value? {
             seen.insert(key)
+            // The file value is checked even when a variable overrides it, so
+            // a broken file does not go unnoticed until the variable is gone.
+            var fromFile: Value?
+            if let stored = values[key] {
+                guard let value = json(stored) else {
+                    let path = name == "root" ? key : "\(name).\(key)"
+                    throw ConfigurationError.badValue(path, "expected \(expected)")
+                }
+                fromFile = value
+            }
             let variable = prefix + EnvironmentSource.upperSnakeCase(key)
             if let raw = source.value(variable) {
                 guard let value = text(raw) else {
@@ -488,12 +498,7 @@ public struct DaemonConfiguration: Sendable {
                 }
                 return value
             }
-            guard let stored = values[key] else { return nil }
-            guard let value = json(stored) else {
-                let path = name == "root" ? key : "\(name).\(key)"
-                throw ConfigurationError.badValue(path, "expected \(expected)")
-            }
-            return value
+            return fromFile
         }
     }
 

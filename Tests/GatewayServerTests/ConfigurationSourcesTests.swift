@@ -105,6 +105,13 @@ final class ConfigurationSourcesTests: XCTestCase {
         XCTAssertEqual(config.drainSeconds, 3, accuracy: 0.0001)
     }
 
+    func testAFileValueOfTheWrongTypeIsRejectedEvenWhenOverridden() {
+        assertBadValue(#"{"server": {"port": "8080"}}"#,
+                       environment: ["AIGATEWAY_SERVER_PORT": "9100"], names: "server.port")
+        assertBadValue(#"{"cache": {"enabled": "yes"}}"#,
+                       environment: ["AIGATEWAY_CACHE_ENABLED": "false"], names: "cache.enabled")
+    }
+
     func testAnEmptyVariableCountsAsNotSet() throws {
         let config = try parse(#"{"server": {"port": 9000}}"#, environment: [
             "AIGATEWAY_SERVER_PORT": "",
