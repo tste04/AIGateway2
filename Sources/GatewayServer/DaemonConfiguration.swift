@@ -510,8 +510,9 @@ public struct DaemonConfiguration: Sendable {
                              quarantineSink: QuarantineSink? = nil) -> GatewayPipeline {
         GatewayPipeline(
             secrets: secrets ? .secrets : nil,
-            // `baseDirectory: nil` keeps the vault, which maps placeholders to
-            // original values, in memory. Persisting it is a host program decision.
+            // `baseDirectory: nil` keeps the vaults, which map placeholders to
+            // original values, in memory. Persisting them is a host program
+            // decision. The gate builds one vault per cache partition.
             pii: pii ? PIIGate(policy: .gatewayDefault, baseDirectory: nil) : nil,
             malware: malware ? StructuralPayloadScanner() : nil,
             dlp: dlp ? DLPScanner(rules: DLPScanner.policyRules) : nil,

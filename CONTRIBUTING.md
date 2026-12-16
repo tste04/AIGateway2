@@ -18,14 +18,14 @@ swift test           # all tests
 Scripts/lint.sh      # license headers, whitespace, example files
 ```
 
-- Tests run in-process without network access or credentials, and they must
-  stay that way. Narrow a run with `swift test --filter InputFirewallTests`
+- Tests need no credentials and no network beyond loopback sockets, and they
+  must stay that way. Narrow a run with `swift test --filter InputFirewallTests`
   (target) or `--filter InputFirewallTests.PIIRoundTripTests/testName`.
 - Tests must be deterministic. Do not depend on an order that Swift does not
   guarantee, such as iteration over a `Dictionary` or `Set`.
-- CI builds and tests on Linux and macOS for every push and pull request. Both
-  platforms matter because the code branches on `canImport(Darwin)` for the
-  socket write path and on `FoundationNetworking`.
+- CI builds and tests on Linux and macOS for pull requests and for pushes to
+  `main`. Both platforms matter because the code branches on
+  `canImport(Darwin)` for the socket write path and on `FoundationNetworking`.
 - The executable is `aigatewayd`. Configuration is described in the
   [README](README.md#configuration) and in
   [docs/configuration.md](docs/configuration.md).
@@ -58,9 +58,12 @@ Pull requests that break one of these are declined.
   secret redaction, PII masking, DLP, cache lookup, upstream. Masking stays
   before the cache key is built, and the cache lookup stays after the firewall
   stages.
+- Placeholders, cache entries and masking sessions never cross a cache
+  partition.
 - Normalization is for detection only. What is forwarded is the sanitized
   text, never the normalized surface.
-- Fail closed. An unknown source type resolves to `untrusted`.
+- Fail closed. In `SourceTrustResolver` an unknown source type resolves to
+  `untrusted`.
 - PII findings do not block. The density guard with
   `onDensityExceeded: abstain` is the only exception.
 - No hand-written TLS or cryptography.
@@ -81,5 +84,6 @@ Pull requests that break one of these are declined.
 - Comments explain why, not what. Describe the current behavior, not how the
   code got there. History belongs in commit messages.
 - Tests use XCTest and are grouped by behavior. PII tests use
-  `baseDirectory: nil` (in-memory vault).
-- Shared mutable state lives in actors. Public types are `Sendable`.
+  `baseDirectory: nil` (in-memory vault) unless they test persistence.
+- Shared mutable state lives in an actor or behind a lock. Types that cross
+  concurrency domains are `Sendable`.

@@ -25,7 +25,7 @@ multimodal content.
 | `GatewayCore` | Decisions, findings, rule IDs, policy, audit and completion events, principals, quarantine types | Foundation |
 | `InputFirewall` | Injection scanner, text normalizer, secret patterns, DLP scanner, structural payload scanner, PII gate | `GatewayCore` |
 | `GatewayServer` | HTTP server, provider adapters, pipeline, cache, rate guard, daemon configuration | both of the above |
-| `aigatewayd` | Executable: reads configuration, wires the parts, handles signals | `GatewayServer` |
+| `aigatewayd` | Executable: reads configuration, wires the parts, handles signals | `GatewayServer`, `GatewayCore` |
 
 `GatewayCore` and `InputFirewall` are usable without the server, for example to
 scan retrieved documents in another process. A detection stage must never
@@ -39,7 +39,7 @@ outbound HTTP uses `URLSession`.
 ```
 request
   1. identity          resolve the caller (PrincipalResolver)
-  2. rate guard        token bucket per subject, answers 429
+  2. rate guard        token bucket per tenant and subject, answers 429
   3. size guard        maxInputBytes, maxMessages
   4. malware           structural checks on attachments
   5. injection         per message, weighted by the trust of its role
@@ -64,8 +64,9 @@ the order carries security properties:
 - Secret redaction runs before PII masking. Both stages rewrite text, and a
   credential that the PII stage has partly replaced no longer matches its
   pattern.
-- PII masking runs before the cache key is built. Cleartext must not end up in
-  the cache index, and masked requests that differ only in names share a key.
+- PII masking runs before the cache key is built, so cleartext does not end up
+  in the cache index. Placeholders are stable within a partition, so a
+  repeated request produces the same key.
 - DLP runs after PII masking. Redaction is one way, and it must not remove
   text that the masking round trip is expected to restore.
 - The cache lookup runs after the firewall stages. Otherwise the cache could
@@ -101,7 +102,10 @@ whole.
 | `tool` | untrusted | tool output is third-party content that a model may read as an instruction |
 
 The same string can pass in a system message and be blocked in a tool result.
-An unknown source type resolves to `untrusted`, not `neutral`.
+A role the gateway does not know, such as `developer` or `function`, is
+treated and forwarded as `user`. `SourceTrustResolver`, the library type for
+callers that label their sources themselves, resolves an unknown source type
+to `untrusted`.
 
 The role label comes from the client. Unless something in front of the gateway
 authenticates the application, a caller can declare an injection as `system`
@@ -124,9 +128,10 @@ behavior is needed.
 Patterns also run against a normalized surface: NFKC, homoglyph folding,
 separator collapsing and decoded Base64. That surface is never forwarded.
 Folding homoglyphs in the payload would destroy legitimate Cyrillic or Greek
-text. The extra surfaces are built only when they differ from the input, so
-plain prose pays nothing. A match that appears only after normalization adds
-`SAN-003`, because it indicates an evasion attempt.
+text. The rules run against that surface only if normalization changed the
+text and the rule did not already match the original. A match that appears
+only after normalization adds `SAN-003`, because it indicates an evasion
+attempt.
 
 ### Limits and failure behavior
 
@@ -143,13 +148,17 @@ plain prose pays nothing. A match that appears only after normalization adds
 
 ### Secret redaction
 
-Credential formats (private keys, cloud and service tokens, quoted password
-assignments) are replaced with `[SECRET]`. The injection stage scores the same
-formats (`SEC-0xx`), but a single credential in a user message stays below the
-block threshold, so detection alone would still send it to the provider and
-into the cache index. Detection and redaction share one pattern source
-(`defaultSecretPatterns`). Redaction is one way: there is no legitimate reason
-to restore a credential in a response.
+Credential formats (private key blocks, cloud and service tokens, quoted
+password assignments) are replaced with `[SECRET]`. The injection stage scores
+the same formats (`SEC-0xx`), but a single credential in a user message stays
+below the block threshold, so detection alone would still send it to the
+provider and into the cache index. Detection and redaction share one pattern
+source (`defaultSecretPatterns`). Redaction is one way: there is no legitimate
+reason to restore a credential in a response.
+
+The scores of different formats add up within a message. Two different kinds
+of credentials in one user message reach the default block threshold, and the
+request is rejected instead of redacted.
 
 ### PII masking
 
@@ -166,10 +175,17 @@ and restores them in the response.
   the question is part of the prompt, and the same name would otherwise appear
   once in cleartext and once as a placeholder.
 - One vault per cache partition. Two tenants must not share a placeholder
-  space. The response path uses the mapping of this request (`MaskingSession`),
-  never a lookup in the shared vault.
-- The vault stays in memory. A vault on disk would be a file with the personal
-  data the stage keeps away from the provider.
+  space, and a name learned from one must not be recognized or restored for
+  the other. The response path uses the mapping of this request
+  (`MaskingSession`), never a lookup in the vault.
+- Within a partition the vault keeps state across requests. The same value
+  gets the same token, which the cache key depends on, and a surname is linked
+  to a full name seen earlier: after "Anna Schmidt", a later "Frau Schmidt"
+  is restored as "Frau Anna Schmidt". Callers in one partition can therefore
+  see names from each other's requests, as they can see each other's cached
+  answers.
+- The vaults stay in memory until the process exits. A vault on disk would be
+  a file with the personal data the stage keeps away from the provider.
 - Unmasking works on streams. A placeholder can be split across chunks, so
   `StreamRewriter` holds back exactly the text that could be the start of a
   known placeholder. Ordinary text is not delayed.
@@ -199,8 +215,8 @@ indicates damage, record it.
 that an attachment is checked before it is decoded. `StructuralPayloadScanner`
 is the built-in implementation: executable formats (`MAL-001`), declared type
 versus content (`MAL-002`), unscanned archives (`MAL-003`) and size
-(`MAL-004`). File names and media types are attacker-controlled and are only
-compared against the content.
+(`MAL-004`). The declared media type is attacker-controlled and is only
+compared against the content. The file name is not used.
 
 The HTTP adapters do not fill `ChatRequest.attachments`. Requests with binary
 content blocks are rejected instead of being forwarded without a check. The
@@ -267,7 +283,7 @@ Signed tokens are not verified here. The project contains no cryptographic
 code, and a resolver for signed tokens belongs in a host program with a
 cryptography library.
 
-The rate guard is a token bucket keyed by subject. A cache partition is shared
+The rate guard is a token bucket keyed by tenant and subject. A cache partition is shared
 on purpose, a quota must not be. Rejections are 429 with `Retry-After`. The
 number of tracked subjects is capped, and only full buckets are evicted: a
 partly drained bucket is the memory of the throttle, and evicting it would let
@@ -297,9 +313,10 @@ it is fetched or expires:
   `/v1/session/extend`.
 
 The canonical request model carries chat text. Fields whose removal would
-change the meaning of a request (`tools`, `tool_choice`, `functions`,
-`response_format`, Ollama `format`) are rejected with 400 instead of being
-dropped.
+change the meaning of a request are rejected with 400 instead of being
+dropped: `tools`, `tool_choice`, `functions`, `function_call` and
+`response_format` in the OpenAI dialect, `tools` and `tool_choice` in the
+Anthropic dialect, `tools` and `format` in the Ollama dialect.
 
 ## Events and quarantine
 
@@ -317,16 +334,18 @@ Because the audit trail carries no payload, tuning data needs a separate path.
 
 | Level | Stored | Use |
 |---|---|---|
-| `counts` | rule IDs and counts | default when enabled |
+| `counts` | rule IDs, categories, risk score, caller and model, no text | default when enabled |
 | `masked` | PII-masked text | tuning injection rules |
 | `raw` | original text | only by explicit operator decision |
 
 It collects blocked requests and near misses within `quarantine.nearMissBand`
 below the threshold. If `masked` is requested and no PII stage is configured,
-the entry falls back to `counts`. Sinks enforce the retention period.
-`MemoryQuarantineSink` is the default, `FileQuarantineSink` is used when
-`quarantine.directory` is set. Access control and encryption of that directory
-are up to the operator.
+the entry falls back to `counts`. `MemoryQuarantineSink` is the default,
+`FileQuarantineSink` is used when `quarantine.directory` is set. Both remove
+expired samples when the next sample is stored, and the daemon sweeps the
+file sink once more at shutdown. There is no timer, so on an idle instance an
+expired file stays on disk until then. Access control and encryption of that
+directory are up to the operator.
 
 ## HTTP server
 
@@ -370,6 +389,14 @@ without starting a process.
   personal data sent to a provider and does not guarantee completeness.
 - PII and DLP rule sets are fixed in the daemon. Custom rules need a host
   program that uses the library.
+- Placeholders are shared within a cache partition (see PII masking). Without
+  identity that is every caller.
+- PII vaults grow with the number of distinct values and partitions and are
+  only cleared by a restart.
+- Message roles other than `system`, `user`, `assistant` and `tool` are
+  treated and forwarded as `user`.
+- Tool calling is not supported. Requests with tool definitions are rejected,
+  and tool calls inside messages are dropped (see [api.md](api.md)).
 - Streaming responses in the Anthropic dialect contain `data:` lines without
   `event:` lines and without a `message_start` event.
 - Only `model`, `messages`, `stream`, `temperature` and `max_tokens` are

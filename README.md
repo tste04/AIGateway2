@@ -15,26 +15,31 @@ and masks personal data before a request leaves your network.
 - Detects prompt injection in English and German, including text hidden with
   invisible characters, homoglyphs, letter spacing or Base64. Blocked requests
   get a 403. Tool results are scanned more strictly than system messages.
-- Replaces credentials (private keys, AWS, GitHub, GitLab, Slack, Stripe,
-  Google, npm and Hugging Face tokens, JWTs, `sk-...` keys, quoted password
-  assignments) with `[SECRET]`.
+- Replaces credentials with `[SECRET]`: private key blocks, AWS access key
+  IDs, GitHub, GitLab, Slack, Google, npm and Hugging Face tokens, Stripe live
+  keys, JWTs, `sk-...` keys and quoted password assignments. A message with
+  two or more different kinds of credentials is blocked instead.
 - Masks personal data (names, email addresses, phone numbers, IBANs, postal
   addresses) with placeholders such as `[Person-1]` and restores the original
   values in the response, including streamed responses. The patterns target
   German-language text.
 - Optional response cache: exact matches out of the box, semantic matches
-  with an embedding service. Entries are separated by tenant and scopes.
+  with an embedding service. Cache entries and PII placeholders are separated
+  by tenant and scopes.
 - Optional rate limit per caller (429 with `Retry-After`).
 - Optional DLP rules: records classification markers, redacts internal URLs.
 - Writes one JSON log line per decision and per completed request, without
-  prompt or response text. Every response carries an `X-Correlation-ID`.
+  prompt or response text. Each processed request gets an `X-Correlation-ID`
+  response header that links it to its log lines.
 - One binary with no dependencies besides Foundation. Runs on Linux and macOS.
 
-Not supported: TLS and client authentication (use a reverse proxy), routing
+Not supported: TLS and user authentication (use a reverse proxy), routing
 between several providers, retries, tool calling, images and other non-text
-content. Requests that use `tools`, `response_format` or binary content are
-rejected with a 400 instead of being forwarded without those fields. Only
-`model`, `messages`, `stream`, `temperature` and `max_tokens` are forwarded.
+content. Requests with tool definitions, a forced response format or binary
+content are rejected with a 400 instead of being forwarded without those
+parts. Only `model`, `messages`, `stream`, `temperature` and `max_tokens` are
+forwarded, and of a message only its role and text. The details are in
+[docs/api.md](docs/api.md#chat-requests).
 
 ## Quickstart
 
@@ -93,7 +98,7 @@ export AIGATEWAY_UPSTREAM_API_KEY=...
 .build/release/aigatewayd
 ```
 
-The gateway has no TLS and does not authenticate clients. Keep the default
+The gateway has no TLS and does not authenticate users. Keep the default
 loopback bind or put a reverse proxy in front.
 
 ### Credentials
@@ -122,7 +127,7 @@ Read from the environment only. There are no keys for them in the JSON file.
 | `AIGATEWAY_SERVER_LOOPBACK_ONLY` | `true` | `true` binds to 127.0.0.1, `false` to all IPv4 interfaces. The Docker image sets `false` |
 | `AIGATEWAY_SERVER_UPSTREAM` | `ollama` | Upstream API format: `openai`, `anthropic` or `ollama` |
 | `AIGATEWAY_SERVER_UPSTREAM_BASE_URL` | `http://127.0.0.1:11434` | Base URL of the upstream API |
-| `AIGATEWAY_SERVER_UPSTREAM_TIMEOUT_SECONDS` | `120` | Seconds to wait for the upstream response |
+| `AIGATEWAY_SERVER_UPSTREAM_TIMEOUT_SECONDS` | `120` | Seconds to wait for the response of the upstream or the next stage |
 | `AIGATEWAY_SERVER_MAX_BODY_BYTES` | `1000000` | Largest accepted request body (413 above) |
 | `AIGATEWAY_SERVER_READ_TIMEOUT_SECONDS` | `30` | Seconds a client may take to send its request |
 | `AIGATEWAY_SERVER_MAX_CONCURRENT_CONNECTIONS` | `64` | Connections handled at the same time (503 above) |
@@ -175,17 +180,18 @@ Injection detection is always on.
 | `AIGATEWAY_RATE_LIMIT_BURST` | `10` | Requests a caller may send at once |
 | `AIGATEWAY_RATE_LIMIT_MAX_TRACKED_SUBJECTS` | `10000` | Callers tracked at the same time |
 | `AIGATEWAY_IDENTITY_ENABLED` | `false` | Accept the `x-gateway-*` identity headers from requests that carry the shared secret |
-| `AIGATEWAY_IDENTITY_ALLOW_ANONYMOUS` | `true` | Process requests without identity headers as anonymous instead of answering 401 |
+| `AIGATEWAY_IDENTITY_ALLOW_ANONYMOUS` | `true` | Process requests without the shared secret as anonymous. `false` answers them with 401 |
 
 Without identity all callers are one anonymous caller: they share one rate
-limit and one cache partition.
+limit, one cache partition and one set of PII placeholders. A name that one
+caller sent can then be recognized, and restored, in another caller's request.
 
 ### Quarantine and masking sessions
 
 | Variable | Default | Description |
 |---|---|---|
 | `AIGATEWAY_QUARANTINE_ENABLED` | `false` | Keep samples of blocked and nearly blocked requests |
-| `AIGATEWAY_QUARANTINE_DETAIL` | `counts` | `counts` (rule IDs only), `masked` (PII-masked text) or `raw` |
+| `AIGATEWAY_QUARANTINE_DETAIL` | `counts` | `counts` (rule IDs and metadata, no text), `masked` (text with credentials and PII replaced) or `raw` |
 | `AIGATEWAY_QUARANTINE_RETENTION` | `604800` | Retention in seconds |
 | `AIGATEWAY_QUARANTINE_NEAR_MISS_BAND` | `0.15` | Distance below the block threshold that still counts as a near miss |
 | `AIGATEWAY_QUARANTINE_DIRECTORY` | | Directory for samples. Unset: memory only |

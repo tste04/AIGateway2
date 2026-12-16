@@ -35,9 +35,12 @@ and in [`.env.example`](../.env.example).
 
 ## JSON file
 
-The file is one JSON object with optional sections. A complete file with all
-keys is in [`aigatewayd.example.json`](aigatewayd.example.json), and a stage
-mode example in [`aigatewayd.stage.example.json`](aigatewayd.stage.example.json).
+The file is one JSON object with optional sections.
+[`aigatewayd.example.json`](aigatewayd.example.json) contains every key except
+`nextStage`, with the default values. Two of its values are examples, because
+the defaults are unset: `embedder.baseURL` and `quarantine.directory`. Remove
+them unless you want an embedding service or samples on disk. A stage mode
+example is in [`aigatewayd.stage.example.json`](aigatewayd.stage.example.json).
 
 ```json
 {
@@ -56,8 +59,9 @@ Sections: `server`, `policy`, `stages`, `cache`, `embedder`, `rateLimit`,
 The daemon refuses to start, with a `startup-failed` log line, if
 
 - the file contains an unknown key,
-- a value has the wrong type (for example `"port": "8080"`) or an environment
-  variable cannot be parsed,
+- a value in the file has the wrong type (for example `"port": "8080"`), also
+  when an environment variable overrides it, or an environment variable
+  cannot be parsed,
 - `server.port` is outside 1 to 65535 or `server.upstream` is not `openai`,
   `anthropic` or `ollama`,
 - `identity.enabled` is true and `AIGATEWAY_IDENTITY_SECRET` is not set,
@@ -108,17 +112,22 @@ export AIGATEWAY_RATE_LIMIT_ENABLED=true
 
 ## Deployment notes
 
-- The gateway speaks plain HTTP and does not authenticate clients. Anyone who
-  can reach the port can use the upstream API key. Keep the default loopback
-  bind, or put a reverse proxy with TLS and authentication in front.
+- The gateway speaks plain HTTP and does not authenticate users. In the
+  default configuration anyone who can reach the port can use the upstream
+  API key. Keep the default loopback bind, or put a reverse proxy with TLS and
+  authentication in front. With `identity.enabled` true and
+  `identity.allowAnonymous` false, requests without the shared secret are
+  answered with 401, which limits access to that proxy.
 - Inside a container the bind must be non-loopback
   (`AIGATEWAY_SERVER_LOOPBACK_ONLY=false`, preset in the Docker image). Publish
   the port on the host's loopback interface: `-p 127.0.0.1:8080:8080`.
 - Logs go to standard error as JSON lines and contain no prompt text. See
   [api.md](api.md#log-output).
-- The quarantine is the only feature that stores request content. With
-  `quarantine.detail` set to `masked` or `raw` and a `quarantine.directory`,
-  samples are written to disk unencrypted. Protect that directory.
+- The quarantine is the only feature that writes request content to disk.
+  With `quarantine.detail` set to `masked` or `raw` and a
+  `quarantine.directory`, samples are stored unencrypted. Protect that
+  directory. Expired samples are deleted when the next sample is stored and
+  at shutdown.
 - PII placeholders, cache entries and masking sessions live in memory and are
   lost on restart.
 - SIGTERM and SIGINT stop the daemon gracefully. Exit status 1 means that

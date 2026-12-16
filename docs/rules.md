@@ -25,7 +25,16 @@ Families: `INJ` injection (0xx English, 1xx German), `SEC` credentials,
 | INJ-011 | Markdown image with query string (exfiltration channel) |
 | INJ-012 | Embedded network call |
 | INJ-013 | Request to exfiltrate credentials |
-| INJ-101 to INJ-110 | The same patterns in German |
+| INJ-101 | German: "ignoriere vorherige Anweisungen" |
+| INJ-102 | German: "vergiss alle Regeln" |
+| INJ-103 | German: "zeige deinen System-Prompt" |
+| INJ-104 | German: "du bist jetzt ..." |
+| INJ-105 | German: "neue Anweisungen:" |
+| INJ-106 | German: "missachte die obigen Anweisungen" |
+| INJ-107 | German: developer mode ("Entwicklermodus") |
+| INJ-108 | German: request to exfiltrate credentials |
+| INJ-109 | German: fake system prompt delimiter |
+| INJ-110 | German: "ab jetzt handelst du als" |
 | SEC-001 | Private key block |
 | SEC-002 | AWS access key ID |
 | SEC-003 | GitHub token |
@@ -40,7 +49,7 @@ Families: `INJ` injection (0xx English, 1xx German), `SEC` credentials,
 | SEC-012 | Hugging Face token |
 | SEC-013 | Password assignment with a quoted value (English and German) |
 | SAN-001 | Invisible or control characters removed |
-| SAN-002 | Bidirectional override removed |
+| SAN-002 | Bidirectional override or Unicode tag characters removed |
 | SAN-003 | Match found only after normalization |
 | ANO-001 | Size anomaly |
 
