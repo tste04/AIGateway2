@@ -88,16 +88,22 @@ let arguments = CommandLine.arguments
 
 if arguments.contains("--help") || arguments.contains("-h") {
     print("""
-    aigatewayd — AI Gateway (Input Firewall)
+    Usage: aigatewayd [--config <path>]
 
-      aigatewayd --config <pfad>   Konfigurationsdatei (JSON)
-      aigatewayd                   Standardwerte, Loopback:8080, Ollama
+    Without options the gateway listens on 127.0.0.1:8080 and forwards to
+    Ollama at http://127.0.0.1:11434.
 
-    Der Upstream-API-Schluessel kommt aus AIGATEWAY_UPSTREAM_API_KEY,
-    niemals aus der Konfigurationsdatei.
+      --config <path>   JSON configuration file (also: AIGATEWAY_CONFIG)
+      -h, --help        Show this text
 
-    SIGTERM/SIGINT beenden geordnet: kein Zulauf mehr, laufende Anfragen
-    zu Ende, dann Schluss.
+    Every setting can also be given as an environment variable named
+    AIGATEWAY_<SECTION>_<KEY>, which takes precedence over the file.
+    Credentials are read from the environment only:
+    AIGATEWAY_UPSTREAM_API_KEY, AIGATEWAY_EMBEDDER_API_KEY and
+    AIGATEWAY_IDENTITY_SECRET. See .env.example and docs/configuration.md.
+
+    SIGTERM and SIGINT stop accepting connections, let requests in flight
+    finish and then exit.
     """)
     exit(0)
 }
@@ -109,7 +115,7 @@ var consumedValueIndex = -1
 if let index = arguments.firstIndex(of: "--config") { consumedValueIndex = index + 1 }
 for (index, argument) in arguments.enumerated().dropFirst() {
     if argument == "--config" || index == consumedValueIndex { continue }
-    fail("unknown argument '\(argument)' — see --help")
+    fail("unknown argument '\(argument)', see --help")
 }
 
 var configurationPath: String?
