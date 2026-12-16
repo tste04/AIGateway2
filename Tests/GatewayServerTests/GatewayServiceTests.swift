@@ -261,6 +261,30 @@ final class GatewayServiceTests: XCTestCase {
         XCTAssertFalse(touched.get(), "the request must never reach the downstream")
     }
 
+    func testRejectedRequestsCarryAReadableMessage() async {
+        let service = makeService(downstream: FakeDownstream())
+
+        let missingModel = RecordingResponder()
+        await service.handle(post("/v1/chat/completions", ["messages": []]), missingModel)
+        XCTAssertEqual(missingModel.status, 400)
+        XCTAssertEqual(missingModel.bodyJSON["error"] as? String,
+                       "malformed request: missing 'model'")
+
+        let notJSON = RecordingResponder()
+        await service.handle(HTTPRequest(method: "POST", path: "/v1/messages", headers: [:],
+                                         body: Data("not json".utf8)), notJSON)
+        XCTAssertEqual(notJSON.status, 400)
+        XCTAssertEqual(notJSON.bodyJSON["error"] as? String,
+                       "malformed request: body is not a JSON object")
+
+        let withTools = RecordingResponder()
+        var body = chatBody("hi")
+        body["tools"] = [["type": "function", "function": ["name": "f"]]]
+        await service.handle(post("/v1/chat/completions", body), withTools)
+        let message = withTools.bodyJSON["error"] as? String ?? ""
+        XCTAssertTrue(message.hasPrefix("field 'tools' is not supported"), message)
+    }
+
     // MARK: Routes
 
     func testHealthzAndUnknownRoute() async {

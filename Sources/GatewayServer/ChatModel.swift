@@ -99,3 +99,14 @@ public enum GatewayServerError: Error, Sendable, Equatable {
     case upstream(status: Int, body: String)
     case unsupported(String)
 }
+
+extension GatewayServerError: CustomStringConvertible {
+    /// The text sent to clients in a 400 response and written to the log.
+    public var description: String {
+        switch self {
+        case .malformedRequest(let detail): return "malformed request: \(detail)"
+        case .upstream(let status, let body): return "upstream returned status \(status): \(body)"
+        case .unsupported(let detail): return detail
+        }
+    }
+}
