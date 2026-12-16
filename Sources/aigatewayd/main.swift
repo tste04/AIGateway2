@@ -11,29 +11,20 @@ import Darwin
 import Glibc
 #endif
 
-// MARK: - Der Daemon
+// MARK: - Daemon
 //
-// Das Gateway war bis hierhin eine Bibliothek. Eine Box im Zielbild ist aber
-// etwas, das man startet, ueberwacht und wieder anhaelt — und das lief bisher
-// nur ueber ein selbstgeschriebenes Host-Programm. Diese Datei ist genau das
-// Host-Programm, einmal richtig gebaut.
+// The host program for the gateway library. It stays thin: read the
+// configuration, wire the stages, handle signals, shut down gracefully.
+// Security logic belongs in the library, where it is tested.
 //
-// Sie bleibt bewusst duenn: Konfiguration lesen, Stufen zusammenstecken,
-// Signale abfangen, geordnet beenden. Jede Zeile Sicherheitslogik hier waere
-// eine, die die Bibliothek nicht hat und die niemand testet.
+// Output goes to stderr as JSON lines. Audit and completion events are
+// payload-free by construction, and nothing is added to them here.
 //
-// AUSGABE GEHT NACH STDERR und ist zeilenweises JSON. Audit- und
-// Abschluss-Ereignisse sind payload-frei — das ist keine Eigenschaft dieses
-// Programms, sondern von `AuditEvent` und `CompletionEvent`; hier wird nur
-// nichts hinzugefuegt.
-//
-// Die Hilfsfunktionen stehen VOR dem ausfuehrbaren Teil: in `main.swift` laeuft
-// alles auf oberster Ebene der Reihe nach, und die Lesereihenfolge soll der
-// Ausfuehrungsreihenfolge entsprechen.
+// Helpers come first because top-level code in `main.swift` runs in source
+// order.
 
-/// Serialisiert die Log-Ausgabe. Der Daemon ist thread-per-connection; ohne
-/// Sperre verschraenkten sich die Writes zweier Ereignisse zu kaputten
-/// JSON-Lines im Audit-Pfad.
+/// Serializes log output. The daemon is thread-per-connection; without the
+/// lock, concurrent writes would interleave into broken JSON lines.
 let noteLock = NSLock()
 
 func note(_ event: String, _ fields: [String: Any] = [:]) {
@@ -41,8 +32,7 @@ func note(_ event: String, _ fields: [String: Any] = [:]) {
     line["event"] = event
     var data = (try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]))
         ?? Data(#"{"event":"log-encoding-failed"}"#.utf8)
-    // Newline an dieselbe `Data` haengen und in EINEM Write ausgeben — zwei
-    // getrennte Writes konnten sich zwischen Threads ueberkreuzen.
+    // Append the newline to the same `Data` so each line is a single write.
     data.append(0x0A)
     noteLock.lock()
     FileHandle.standardError.write(data)
@@ -54,9 +44,8 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
-// Beide Ereignistypen tragen bewusst KEINEN Nutzinhalt. Hier wird nur
-// umgeformt; wer ein Feld ergaenzt, das Prompt-Text traegt, bricht die
-// Kern-Invariante.
+// Both event types carry no payload and are only reshaped here. A field that
+// carries prompt text would break that invariant.
 
 func auditFields(_ event: AuditEvent) -> [String: Any] {
     [
@@ -84,8 +73,8 @@ func completionFields(_ event: CompletionEvent) -> [String: Any] {
         "status": event.status,
         "cache_hit": event.cacheHit,
     ]
-    // Fehlt die Meldung des Providers, bleibt das Feld WEG. Eine 0 waere eine
-    // erfundene Kostenzeile — geschaetzt wird nie.
+    // No usage report from the provider means no fields; a 0 would be an
+    // invented cost figure.
     if let usage = event.usage {
         fields["prompt_tokens"] = usage.promptTokens
         fields["completion_tokens"] = usage.completionTokens
@@ -93,7 +82,7 @@ func completionFields(_ event: CompletionEvent) -> [String: Any] {
     return fields
 }
 
-// MARK: - Aufruf
+// MARK: - Invocation
 
 let arguments = CommandLine.arguments
 
@@ -113,10 +102,9 @@ if arguments.contains("--help") || arguments.contains("-h") {
     exit(0)
 }
 
-// Ein unbekanntes Argument ist ein Fehler, kein Achselzucken — dieselbe
-// Regel wie fuer unbekannte Schluessel in der Konfigurationsdatei: still
-// ignoriert liefe der Daemon mit Standardwerten, waehrend der Betreiber
-// glaubt, seine Option gesetzt zu haben (`--confg` tippt sich schnell).
+// An unknown argument is an error, like an unknown configuration key:
+// silently ignored, the daemon would run with defaults while the operator
+// believes an option is set (for example a mistyped `--confg`).
 var consumedValueIndex = -1
 if let index = arguments.firstIndex(of: "--config") { consumedValueIndex = index + 1 }
 for (index, argument) in arguments.enumerated().dropFirst() {
@@ -135,11 +123,10 @@ if let index = arguments.firstIndex(of: "--config") {
     }
 }
 
-// MARK: - Zusammenbau
+// MARK: - Wiring
 
-// Die Quarantaene-Senke kann beim Start scheitern (Verzeichnis nicht
-// beschreibbar) — dann faellt der Daemon laut, statt Vorfaelle still zu
-// verlieren.
+// A quarantine sink that cannot be created (directory not writable) stops
+// startup instead of silently losing samples.
 let quarantineSink: QuarantineSink?
 do {
     quarantineSink = try configuration.makeQuarantineSink()
@@ -152,8 +139,8 @@ let pipeline = configuration.makePipeline(
     quarantineSink: quarantineSink)
 let rateGuard = configuration.makeRateGuard()
 
-// Proxy- oder Stufenbetrieb. Der Unterschied ist eine Zeile hier und keine in
-// der Firewall — genau dafuer ist die `Downstream`-Naht da.
+// Proxy mode or stage mode. Stage mode only swaps in a `StageDownstream`; the
+// firewall is the same in both.
 let principals = configuration.makePrincipalResolver()
 let service: GatewayService
 if let next = configuration.nextStageURL {
@@ -195,19 +182,17 @@ note("started", [
     "rate_limit": configuration.rateLimit.enabled,
 ])
 
-// MARK: - Geordnet beenden
+// MARK: - Graceful shutdown
 //
-// Der Default-Handler von SIGTERM beendet den Prozess sofort — mitten in einer
-// Anfrage, deren Modellaufruf bereits bezahlt ist. Deshalb ignoriert, und der
-// eigentliche Ablauf haengt an einer `DispatchSourceSignal`: die feuert im
-// regulaeren Programmfluss und darf deshalb tun, was ein Signal-Handler nicht
-// darf (Speicher anfassen, Sperren nehmen, warten).
+// The default SIGTERM action would end the process in the middle of a request
+// whose model call is already paid for. The signals are ignored and handled
+// by a `DispatchSourceSignal`, which fires in regular program flow and may do
+// what a signal handler may not (allocate, take locks, wait).
 
 let stopped = DispatchSemaphore(value: 0)
 
-// Die Quellen muessen am Leben bleiben, solange der Prozess laeuft: eine
-// freigegebene `DispatchSourceSignal` hoert auf zu feuern, und das Signal
-// faende dann keinen Empfaenger.
+// The sources must stay referenced: a released `DispatchSourceSignal` stops
+// firing.
 let signalSources: [DispatchSourceSignal] = [SIGTERM, SIGINT].map { number in
     signal(number, SIG_IGN)
     let source = DispatchSource.makeSignalSource(signal: number, queue: .global())
@@ -225,16 +210,15 @@ note("stopping", ["drain_seconds": configuration.drainSeconds,
                   "sources": signalSources.count])
 let drained = service.stop(drainSeconds: configuration.drainSeconds)
 
-// Stopp-Pflege der Datei-Senke. Der Sweep laeuft sonst nur vor einem
-// Schreiben — eine still gewordene Instanz truege abgelaufene Vorfaelle
-// ueber ihr Prozessende hinaus auf der Platte. Semaphor-Bruecke, weil der
-// Daemon oben synchron laeuft und die Senke ein Actor ist.
+// Final sweep of the file sink, which otherwise sweeps only before a write
+// and would leave expired samples on disk after exit. The semaphore bridges
+// this synchronous code to the sink actor.
 if let fileSink = quarantineSink as? FileQuarantineSink {
     let sinkDone = DispatchSemaphore(value: 0)
     Task {
         await fileSink.sweep()
-        // Verlorene Vorfaelle sind ein Betriebsproblem (volle Platte,
-        // entzogene Rechte) und sollen im Log stehen, nicht nur im Zaehler.
+        // Lost samples are an operational problem (full disk, revoked
+        // permissions) and belong in the log, not only in the counter.
         let failed = await fileSink.failedWriteCount()
         if failed > 0 {
             note("quarantine-write-failures", ["count": failed])
@@ -244,7 +228,7 @@ if let fileSink = quarantineSink as? FileQuarantineSink {
     sinkDone.wait()
 }
 
-// Ehrlich melden, statt einen sauberen Stopp zu behaupten: wer nach einem
-// `false` sucht, findet die Laeufe, in denen Anfragen abgeschnitten wurden.
+// Report the drain result instead of claiming a clean stop: `false` marks the
+// runs in which requests were cut off.
 note("stopped", ["drained": drained])
 exit(drained ? 0 : 1)
