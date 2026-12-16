@@ -160,7 +160,9 @@ enum JSONHelper {
         guard let array = raw as? [[String: Any]] else { return [] }
         return try array.compactMap { entry in
             guard let roleRaw = entry["role"] as? String else { return nil }
-            guard !carriesNonTextBlocks(entry["content"]) else {
+            // Ollama attaches images to a message in an `images` array.
+            let hasImages = (entry["images"] as? [Any])?.isEmpty == false
+            guard !carriesNonTextBlocks(entry["content"]), !hasImages else {
                 throw GatewayServerError.unsupported(
                     "this gateway forwards text only; it does not yet carry binary content "
                     + "blocks and refuses to silently drop them")

@@ -84,6 +84,18 @@ final class AdapterRejectionTests: XCTestCase {
                              "a binary block with a text field must not slip through")
     }
 
+    func testOllamaMessageWithImagesIsRejectedNotDropped() throws {
+        let message: [String: Any] = ["role": "user", "content": "What is in this picture?",
+                                      "images": ["AAAA"]]
+        XCTAssertThrowsError(try decode(OllamaAdapter(), ["model": "m", "messages": [message]])) { error in
+            guard case GatewayServerError.unsupported = error else {
+                return XCTFail("expected .unsupported, got: \(error)")
+            }
+        }
+        let empty: [String: Any] = ["role": "user", "content": "Hello", "images": [String]()]
+        XCTAssertNoThrow(try decode(OllamaAdapter(), ["model": "m", "messages": [empty]]))
+    }
+
     func testTextOnlyBlockArrayIsAccepted() throws {
         let block: [String: Any] = [
             "role": "user",
