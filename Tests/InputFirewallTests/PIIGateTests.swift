@@ -23,6 +23,27 @@ private func personToken(_ mapping: [String: String], for value: String) -> Stri
 
 final class PIIRoundTripTests: XCTestCase {
 
+    func testPartitionsHaveSeparateVaults() async {
+        let gate = makeGate()
+        _ = await gate.mask("Frau Anna Schmidt kommt.", partition: "a")
+        let other = await gate.mask("Frau Schmidt kommt.", partition: "b")
+        XCTAssertFalse(other.session.mapping.values.contains("Anna Schmidt"))
+
+        let same = await gate.mask("Frau Schmidt kommt.", partition: "a")
+        XCTAssertTrue(same.session.mapping.values.contains("Anna Schmidt"),
+                      "within a partition the surname is linked to the known name")
+        let known = await gate.mappings(partition: "b").map(\.value)
+        XCTAssertEqual(known, ["Schmidt"])
+    }
+
+    func testAGateAroundOnePseudonymizerSharesItsVault() async {
+        let gate = PIIGate(pseudonymizer: Pseudonymizer(vault: PseudonymVault(fileURL: nil),
+                                                        policy: .gatewayDefault))
+        _ = await gate.mask("Frau Anna Schmidt kommt.", partition: "a")
+        let other = await gate.mask("Frau Schmidt kommt.", partition: "b")
+        XCTAssertTrue(other.session.mapping.values.contains("Anna Schmidt"))
+    }
+
     func testMaskThenUnmaskRestoresOriginal() async {
         let gate = makeGate()
         let original = "Bitte an Frau Anna Schmidt senden, IBAN DE02120300000000202051."

@@ -208,7 +208,8 @@ public actor GatewayPipeline {
         }
 
         // PII masking, before the cache key is built: no original values in the
-        // cache index, and masked requests collide more often (higher hit rate).
+        // cache index. The vault is the one of the caller's cache partition, so
+        // placeholders and learned names stay within that partition.
         var mapping: [String: String] = [:]
         if let pii {
             let piiStart = DispatchTime.now().uptimeNanoseconds
@@ -221,12 +222,13 @@ public actor GatewayPipeline {
             var masked: [ChatMessage] = []
             var piiRisk = 0.0
             for message in forwarded.messages {
-                let outcome = await pii.mask(message.content)
+                let outcome = await pii.mask(message.content,
+                                             partition: principal.cachePartition)
                 findings += outcome.scan.findings
                 piiRisk = max(piiRisk, policy.disposition(for: outcome.scan).1)
                 wasModified = wasModified || outcome.scan.wasModified
-                // The shared vault issues stable tokens, so colliding keys carry
-                // the same value.
+                // The vault issues stable tokens, so colliding keys carry the
+                // same value.
                 mapping.merge(outcome.session.mapping) { current, _ in current }
                 masked.append(ChatMessage(role: message.role, content: outcome.maskedContent))
             }
@@ -480,7 +482,7 @@ public actor GatewayPipeline {
             // as on the request path.
             if let pii {
                 let text = secrets?.scan(rawContent, trust: .neutral).content ?? rawContent
-                content = await pii.mask(text).maskedContent
+                content = await pii.mask(text, partition: principal.cachePartition).maskedContent
             } else {
                 detail = .counts
                 content = nil

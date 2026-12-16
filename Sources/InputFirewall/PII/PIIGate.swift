@@ -10,9 +10,13 @@ import GatewayCore
 // request path and restored on the response path. The provider only ever sees
 // placeholders, the user only ever sees the real data.
 //
-// The stage runs after the injection scan and before the cache key is built.
-// The cache key must not contain original values, and after masking, requests
-// that differ only in names become identical, which also raises the hit rate.
+// The stage runs after the injection scan and before the cache key is built,
+// so the cache key contains no original values.
+//
+// Placeholders are stable within a partition: the same value gets the same
+// token in every request, and a name learned once is recognized later. A
+// partition therefore has its own vault. Callers in different partitions
+// must not see each other's values or learn from each other's requests.
 
 /// The mapping for restoring one request.
 ///
@@ -62,17 +66,47 @@ public actor PIIGate: ContentScanner {
 
     public nonisolated let stageName = "pii"
 
+    /// The pseudonymizer of the default partition.
     private let pseudonymizer: Pseudonymizer
+    private let defaultPartition: String
+    /// Builds the pseudonymizer of a further partition. `nil` if the gate was
+    /// created around one pseudonymizer, which then serves every partition.
+    private let makePseudonymizer: (@Sendable (String) -> Pseudonymizer)?
+    /// Pseudonymizers of the other partitions, created on first use and kept
+    /// for the lifetime of the gate.
+    private var pseudonymizers: [String: Pseudonymizer] = [:]
 
+    /// A gate around one pseudonymizer. All partitions share its vault, so
+    /// use it only where every caller may see the same values.
     public init(pseudonymizer: Pseudonymizer) {
         self.pseudonymizer = pseudonymizer
+        self.defaultPartition = "default"
+        self.makePseudonymizer = nil
     }
 
-    /// Convenience initializer: builds vault and gate from a policy.
-    /// `baseDirectory == nil` means in-memory only (stateless nodes).
+    /// Builds the gate from a policy, with one vault per partition.
+    /// `baseDirectory == nil` keeps the vaults in memory (stateless nodes).
+    ///
+    /// - Parameter partition: The partition used when `mask` is called
+    ///   without one.
     public init(policy: PseudonymizationPolicy, baseDirectory: URL?, partition: String = "default") {
-        let url = baseDirectory.map { PseudonymVault.url(baseDirectory: $0, partition: partition) }
-        self.pseudonymizer = Pseudonymizer(vault: PseudonymVault(fileURL: url), policy: policy)
+        let make: @Sendable (String) -> Pseudonymizer = { partition in
+            let url = baseDirectory.map { PseudonymVault.url(baseDirectory: $0, partition: partition) }
+            return Pseudonymizer(vault: PseudonymVault(fileURL: url), policy: policy)
+        }
+        self.pseudonymizer = make(partition)
+        self.defaultPartition = partition
+        self.makePseudonymizer = make
+    }
+
+    private func pseudonymizer(for partition: String?) -> Pseudonymizer {
+        guard let partition, partition != defaultPartition, let makePseudonymizer else {
+            return pseudonymizer
+        }
+        if let existing = pseudonymizers[partition] { return existing }
+        let created = makePseudonymizer(partition)
+        pseudonymizers[partition] = created
+        return created
     }
 
     // MARK: - Request path
@@ -81,9 +115,14 @@ public actor PIIGate: ContentScanner {
     /// Use this on the request path; `scan(_:trust:)` discards the session and
     /// only fits where no response comes back.
     ///
-    /// - Parameter sparingQuery: The user's question. With `keepQueriedEntity`,
-    ///   people named in it stay in cleartext; the recipient knows them anyway.
-    public func mask(_ content: String, sparingQuery: String? = nil) async -> PIIOutcome {
+    /// - Parameters:
+    ///   - sparingQuery: The user's question. With `keepQueriedEntity`, people
+    ///     named in it stay in cleartext; the recipient knows them anyway.
+    ///   - partition: Whose vault to use. The gateway passes the caller's cache
+    ///     partition. `nil` selects the default partition.
+    public func mask(_ content: String, sparingQuery: String? = nil,
+                     partition: String? = nil) async -> PIIOutcome {
+        let pseudonymizer = pseudonymizer(for: partition)
         let policy = pseudonymizer.policy
         guard policy.enabled else {
             return PIIOutcome(scan: .clean(content), session: .empty, density: 0)
@@ -143,13 +182,14 @@ public actor PIIGate: ContentScanner {
 
     // MARK: - Operations
 
-    /// Restores from the vault's mappings (CLI and reports). On the response
-    /// path prefer `MaskingSession.unmask`.
-    public func restore(_ text: String) async -> String {
-        await pseudonymizer.restore(text)
+    /// Restores from the mappings of a partition's vault (CLI and reports).
+    /// On the response path prefer `MaskingSession.unmask`.
+    public func restore(_ text: String, partition: String? = nil) async -> String {
+        await pseudonymizer(for: partition).restore(text)
     }
 
-    public func mappings() async -> [(token: String, value: String, category: String)] {
-        await pseudonymizer.mappings()
+    public func mappings(partition: String? = nil) async
+    -> [(token: String, value: String, category: String)] {
+        await pseudonymizer(for: partition).mappings()
     }
 }
