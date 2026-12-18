@@ -139,6 +139,30 @@ enum JSONHelper {
         "audio", "input_audio", "document", "video",
     ]
 
+    /// Block types of the tool-use protocol. Planned but not carried yet —
+    /// see docs/tool-use-plan.md. Until then they are rejected like binary
+    /// blocks: `flattenContent` would silently drop a call or a result, and
+    /// the model would answer a different conversation than the agent had.
+    static let toolBlockTypes: Set<String> = [
+        "tool_use", "tool_result", "server_tool_use",
+    ]
+
+    /// Whether a message takes part in the tool-use protocol: tool blocks in
+    /// its content (Anthropic), or call fields on the message itself
+    /// (OpenAI `tool_calls`/`function_call`, a result's `tool_call_id`).
+    static func carriesToolContent(_ entry: [String: Any]) -> Bool {
+        if entry["tool_calls"] != nil || entry["function_call"] != nil
+            || entry["tool_call_id"] != nil {
+            return true
+        }
+        guard let blocks = entry["content"] as? [[String: Any]] else { return false }
+        return blocks.contains { block in
+            if let type = block["type"] as? String, toolBlockTypes.contains(type) { return true }
+            // The pairing key reveals a tool result even without a `type`.
+            return block["tool_use_id"] != nil
+        }
+    }
+
     /// Whether the content carries binary blocks, which `flattenContent` would
     /// drop without a trace.
     ///
@@ -160,6 +184,11 @@ enum JSONHelper {
         guard let array = raw as? [[String: Any]] else { return [] }
         return try array.compactMap { entry in
             guard let roleRaw = entry["role"] as? String else { return nil }
+            guard !carriesToolContent(entry) else {
+                throw GatewayServerError.unsupported(
+                    "tool calls and tool results are not supported yet; the gateway "
+                    + "refuses to silently drop them (see docs/tool-use-plan.md)")
+            }
             // Ollama attaches images to a message in an `images` array.
             let hasImages = (entry["images"] as? [Any])?.isEmpty == false
             guard !carriesNonTextBlocks(entry["content"]), !hasImages else {

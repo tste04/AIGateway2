@@ -50,6 +50,66 @@ final class AdapterRejectionTests: XCTestCase {
         XCTAssertEqual(request.temperature, 0.2)
     }
 
+    // The tool-use protocol can also appear one level below the `tools` field:
+    // as blocks inside a message (Anthropic) or as fields on the message
+    // object (OpenAI). A conversation history that carries them without the
+    // top-level field would otherwise pass with the calls silently flattened
+    // away — the same failure class as a dropped image block. Rejected until
+    // docs/tool-use-plan.md is built.
+    func testAnthropicToolUseBlockIsRejectedNotFlattened() {
+        let message: [String: Any] = ["role": "assistant", "content": [
+            ["type": "text", "text": "Let me check."],
+            ["type": "tool_use", "id": "tu_1", "name": "read_file",
+             "input": ["path": "/etc/hosts"]],
+        ]]
+        XCTAssertThrowsError(try decode(AnthropicAdapter(), minimal(["messages": [message]])),
+                             "a tool_use block must be rejected, not silently dropped")
+    }
+
+    func testAnthropicToolResultBlockIsRejectedEvenWithoutType() {
+        // The pairing key alone reveals the block; a missing `type` must not
+        // smuggle a result past the check.
+        let message: [String: Any] = ["role": "user", "content": [
+            ["tool_use_id": "tu_1", "content": "file contents here"],
+        ]]
+        XCTAssertThrowsError(try decode(AnthropicAdapter(), minimal(["messages": [message]])))
+    }
+
+    func testOpenAIToolCallsOnMessageAreRejected() {
+        let message: [String: Any] = ["role": "assistant", "content": "",
+                                      "tool_calls": [["id": "c1", "type": "function",
+                                                      "function": ["name": "f", "arguments": "{}"]]]]
+        XCTAssertThrowsError(try decode(OpenAIAdapter(), minimal(["messages": [message]])))
+    }
+
+    func testOpenAIToolRoleMessageWithCallIDIsRejected() {
+        let message: [String: Any] = ["role": "tool", "tool_call_id": "c1",
+                                      "content": "result text"]
+        XCTAssertThrowsError(try decode(OpenAIAdapter(), minimal(["messages": [message]])))
+    }
+
+    func testLegacyFunctionCallOnMessageIsRejected() {
+        let message: [String: Any] = ["role": "assistant", "content": "",
+                                      "function_call": ["name": "f", "arguments": "{}"]]
+        XCTAssertThrowsError(try decode(OpenAIAdapter(), minimal(["messages": [message]])))
+    }
+
+    func testOllamaToolCallsOnMessageAreRejected() {
+        let message: [String: Any] = ["role": "assistant", "content": "",
+                                      "tool_calls": [["function": ["name": "f", "arguments": [:]]]]]
+        XCTAssertThrowsError(try decode(OllamaAdapter(), minimal(["messages": [message]])))
+    }
+
+    func testPlainToolRoleTextMessageIsStillAccepted() throws {
+        // A bare tool-role text message carries no protocol fields and stays
+        // valid: the canonical model scans it at untrusted weight, which is
+        // the baseline the tool-use plan builds on.
+        let request = try decode(OpenAIAdapter(), minimal(
+            ["messages": [["role": "tool", "content": "log line"]]]))
+        XCTAssertEqual(request.messages.first?.role, .tool)
+        XCTAssertEqual(request.messages.first?.content, "log line")
+    }
+
     // Binary content blocks are rejected because the gateway carries text only.
     // Like `tools`, they fail closed instead of being dropped silently.
     func testBinaryContentBlockIsRejectedNotDropped() throws {
