@@ -79,17 +79,27 @@ agent traffic around the gateway instead of through it.
 9. **Rule IDs are add-only**, as always. New findings (e.g. a blocked
    definition) get new IDs; nothing is renamed.
 
-## Open decision to settle in phase 5
+## Settled: `cache_control` and `metadata`
 
-`cache_control` (prompt caching) and `metadata` on Anthropic requests:
-Claude Code sends both. They do not change the meaning of a request, only
-its cost and attribution, so the strict reading of "refuse, don't drop" does
-not apply — but the canonical re-encode would drop them silently, which
-costs the operator real money in lost prompt-cache hits. Recommendation:
-accept and **preserve** `metadata` verbatim; accept and **drop**
-`cache_control` in v1 with a documented limitation, preserve it block-level
-in v2. To be decided against captured Claude Code traffic, not against the
-API reference alone.
+Claude Code sends both. Neither changes the meaning of a request, so the
+strict reading of "refuse, don't drop" does not apply; the question is cost.
+
+- **`metadata`: pass through verbatim.** It is attribution, not content.
+- **`cache_control`: preserve, in phase 5 — not deferred to v2.** Claude
+  Code lives on prompt caching: an agent session resends its whole growing
+  history every turn, and cached input tokens cost a fraction of the base
+  price. A gateway that drops the cache markers multiplies the operator's
+  API bill on long sessions, which is an adoption killer for the primary
+  target. The cost of preserving it is contained: an opaque per-message
+  annotation field in the canonical model that adapters carry through
+  untouched.
+
+  The masking design makes this work rather than fighting it: placeholders
+  are deterministic per partition, so the masked history is stable across
+  turns and cached prefixes keep hitting *through* the gateway. Prompt
+  caching survives the firewall — that belongs in the README once built,
+  because it is a property competing designs (random placeholders) do not
+  have.
 
 ## Phases
 
@@ -125,7 +135,8 @@ Tests: a placeholder split across chunks inside `arguments`, interleaved
 text and tool blocks, a stream error mid-block.
 
 **Phase 5 — Claude Code compatibility.** Captured real traces as fixtures;
-settle the `cache_control`/`metadata` decision; system-prompt-as-blocks;
+implement the settled `cache_control`/`metadata` handling (preserve both,
+see above); system-prompt-as-blocks;
 document the exact subset of the Messages API the gateway understands in
 `docs/api.md`. Acceptance test: Claude Code pointed at the gateway via
 `ANTHROPIC_BASE_URL` completes a session that reads a file containing a
