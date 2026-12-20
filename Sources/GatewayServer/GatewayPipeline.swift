@@ -133,6 +133,7 @@ public actor GatewayPipeline {
         // otherwise a large image would pass because it is not text.
         let payloadBytes = request.scannableText.utf8.count
             + request.attachments.reduce(0) { $0 + $1.bytes.count }
+            + request.toolBytes
         if payloadBytes > policy.maxInputBytes {
             let finding = Finding(
                 ruleID: Self.ruleOversizedInput, category: .anomaly, severity: .high, weight: 1.0,

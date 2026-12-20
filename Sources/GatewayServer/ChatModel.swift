@@ -115,10 +115,31 @@ public struct ChatRequest: Sendable, Codable, Equatable {
     }
 
     /// Applies `transform` to the content of every message (used for masking).
+    /// Copies and mutates rather than rebuilding, so fields beyond content —
+    /// tool calls, pairing ids — survive the rewrite.
     public func mappingContents(_ transform: (String) -> String) -> ChatRequest {
         var copy = self
-        copy.messages = messages.map { ChatMessage(role: $0.role, content: transform($0.content)) }
+        copy.messages = messages.map { message in
+            var rewritten = message
+            rewritten.content = transform(message.content)
+            return rewritten
+        }
         return copy
+    }
+
+    /// Bytes the tool protocol adds to the scanned surface: definitions and
+    /// call arguments. The size guard counts them next to text and
+    /// attachments — a guard that cannot see them can be flooded through them.
+    public var toolBytes: Int {
+        let definitionBytes = (tools ?? []).reduce(0) {
+            $0 + $1.name.utf8.count + $1.description.utf8.count + $1.schemaJSON.utf8.count
+        }
+        let argumentBytes = messages.reduce(0) { sum, message in
+            sum + (message.toolCalls ?? []).reduce(0) {
+                $0 + $1.name.utf8.count + $1.argumentsJSON.utf8.count
+            }
+        }
+        return definitionBytes + argumentBytes
     }
 }
 

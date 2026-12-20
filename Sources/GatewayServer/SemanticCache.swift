@@ -181,6 +181,10 @@ public enum CacheEligibility {
                                    policy: SemanticCachePolicy) -> Bool {
         guard policy.enabled else { return false }
         if request.messages.contains(where: { $0.role == .tool }) { return false }
+        // A tool call is a side effect in the making; replaying one from the
+        // cache would be wrong even when the text matches.
+        if request.tools?.isEmpty == false { return false }
+        if request.messages.contains(where: { $0.toolCalls?.isEmpty == false }) { return false }
         if let temperature = request.temperature, temperature > policy.maxTemperature {
             return false
         }
