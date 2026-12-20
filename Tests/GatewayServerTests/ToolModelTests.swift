@@ -94,6 +94,45 @@ final class ToolModelTests: XCTestCase {
         XCTAssertFalse(CacheEligibility.isCacheable(request, policy: .on))
     }
 
+    // Branch-review finding: the stage loops rebuilt messages from role and
+    // content, so the REAL path stripped exactly what mappingContents keeps —
+    // the preservation test above pinned a helper nothing in production
+    // calls. These two run the whole pipeline.
+    func testPipelinePreservesToolFieldsIntoForward() async {
+        var policy = GatewayPolicy.standard
+        policy.stageBudgetMilliseconds = 10_000
+        let pipe = GatewayPipeline(
+            pii: PIIGate(policy: .gatewayDefault, baseDirectory: nil),
+            dlp: DLPScanner(),
+            policy: policy)
+        let request = ChatRequest(model: "m", messages: [
+            ChatMessage(role: .assistant, content: "checking", toolCalls: [call]),
+            ChatMessage(role: .tool, content: "Bitte an Frau Anna Schmidt senden.",
+                        toolCallID: "c1"),
+        ])
+        let outcome = await pipe.process(request, principal: .anonymous)
+        XCTAssertEqual(outcome.forward?.messages.first?.toolCalls, [call],
+                       "the stages must not strip what mappingContents keeps")
+        XCTAssertEqual(outcome.forward?.messages.last?.toolCallID, "c1")
+        XCTAssertFalse(outcome.forward?.messages.last?.content
+                        .contains("Anna Schmidt") ?? true,
+                       "masking itself must still happen")
+    }
+
+    func testPipelineCacheRefusesForwardedToolCalls() async {
+        var policy = GatewayPolicy.standard
+        policy.stageBudgetMilliseconds = 10_000
+        let pipe = GatewayPipeline(policy: policy, cache: SemanticCache(policy: .on))
+        let request = ChatRequest(model: "m", messages: [
+            ChatMessage(role: .assistant, content: "", toolCalls: [call]),
+            ChatMessage(role: .user, content: "a perfectly plain question"),
+        ])
+        let outcome = await pipe.process(request, principal: .anonymous)
+        XCTAssertNil(outcome.cacheTicket,
+                     "a tool-calling history must never be stored")
+        XCTAssertNil(outcome.cached)
+    }
+
     // MARK: Contract pins (expected to pass from the first run)
 
     func testToolFieldsRoundTripThroughCodable() throws {
