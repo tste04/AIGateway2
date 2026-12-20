@@ -183,7 +183,11 @@ public actor GatewayPipeline {
             findings += result.findings
             worstRisk = max(worstRisk, policy.disposition(for: result).1)
             wasModified = wasModified || result.wasModified
-            scanned.append(ChatMessage(role: message.role, content: result.content))
+            // Copy and mutate: a rebuild from role and content would strip
+            // fields beyond them (tool calls, pairing ids) on the real path.
+            var rewritten = message
+            rewritten.content = result.content
+            scanned.append(rewritten)
         }
         sanitized.messages = scanned
         timings.append(budgetTiming(injection.stageName, since: injectionStart))
@@ -231,7 +235,9 @@ public actor GatewayPipeline {
                 // The vault issues stable tokens, so colliding keys carry the
                 // same value.
                 mapping.merge(outcome.session.mapping) { current, _ in current }
-                masked.append(ChatMessage(role: message.role, content: outcome.maskedContent))
+                var rewritten = message
+                rewritten.content = outcome.maskedContent
+                masked.append(rewritten)
             }
             forwarded.messages = masked
             worstRisk = max(worstRisk, piiRisk)
@@ -414,7 +420,9 @@ public actor GatewayPipeline {
             findings += result.findings
             risk = max(risk, policy.disposition(for: result).1)
             wasModified = wasModified || result.wasModified
-            cleaned.append(ChatMessage(role: message.role, content: result.content))
+            var rewritten = message
+            rewritten.content = result.content
+            cleaned.append(rewritten)
         }
         request.messages = cleaned
         timings.append(budgetTiming(scanner.stageName, since: start))
