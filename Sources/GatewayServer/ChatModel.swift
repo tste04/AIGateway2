@@ -16,10 +16,48 @@ public struct ChatMessage: Sendable, Codable, Equatable {
 
     public var role: Role
     public var content: String
+    /// Calls the model makes in an assistant message. `nil` on every other
+    /// role, and on wire traffic until the adapters carry tool blocks
+    /// (docs/tool-use-plan.md, phases 3 and 6).
+    public var toolCalls: [ToolCall]?
+    /// On a tool-role message: the id of the call this message answers.
+    public var toolCallID: String?
 
-    public init(role: Role, content: String) {
+    public init(role: Role, content: String,
+                toolCalls: [ToolCall]? = nil, toolCallID: String? = nil) {
         self.role = role
         self.content = content
+        self.toolCalls = toolCalls
+        self.toolCallID = toolCallID
+    }
+}
+
+/// A tool the client offers the model. The parameter schema is carried as
+/// raw JSON text, verbatim: the gateway checks content, not types, and
+/// re-encoding an arbitrary schema could silently alter it.
+public struct ToolDefinition: Sendable, Codable, Equatable {
+    public var name: String
+    public var description: String
+    public var schemaJSON: String
+
+    public init(name: String, description: String = "", schemaJSON: String = "{}") {
+        self.name = name
+        self.description = description
+        self.schemaJSON = schemaJSON
+    }
+}
+
+/// One call the model makes: which tool, with which arguments. Arguments are
+/// raw JSON text, carried verbatim for the same reason as the schema.
+public struct ToolCall: Sendable, Codable, Equatable {
+    public var id: String
+    public var name: String
+    public var argumentsJSON: String
+
+    public init(id: String, name: String, argumentsJSON: String = "{}") {
+        self.id = id
+        self.name = name
+        self.argumentsJSON = argumentsJSON
     }
 }
 
@@ -43,6 +81,9 @@ public struct ChatRequest: Sendable, Codable, Equatable {
     public var stream: Bool
     public var temperature: Double?
     public var maxTokens: Int?
+    /// Tools the client offers the model. `nil` on wire traffic until the
+    /// adapters carry the tool protocol (docs/tool-use-plan.md).
+    public var tools: [ToolDefinition]?
     /// Filled by library callers only, which enables the malware stage. The
     /// HTTP adapters reject requests with binary content blocks instead of
     /// filling this field or dropping the blocks silently.
@@ -50,12 +91,14 @@ public struct ChatRequest: Sendable, Codable, Equatable {
 
     public init(model: String, messages: [ChatMessage], stream: Bool = false,
                 temperature: Double? = nil, maxTokens: Int? = nil,
+                tools: [ToolDefinition]? = nil,
                 attachments: [Attachment] = []) {
         self.model = model
         self.messages = messages
         self.stream = stream
         self.temperature = temperature
         self.maxTokens = maxTokens
+        self.tools = tools
         self.attachments = attachments
     }
 
